@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "mbrid"
 version = "0.1.0"
+dependencies = [
+ "mbrid-bridge",
+]
+
+[[package]]
+name = "mbrid-bridge"
+version = "0.1.0"

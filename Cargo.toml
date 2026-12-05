@@ -5,4 +5,8 @@ edition = "2024"
 license = "Apache-2.0"
 description = "A Rust SDK for an MCP gateway."
 
+[workspace]
+members = ["crates/bridge"]
+
 [dependencies]
+mbrid-bridge = { path = "crates/bridge" }
