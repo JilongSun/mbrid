@@ -10,3 +10,9 @@ members = ["crates/bridge"]
 
 [dependencies]
 mbrid-bridge = { path = "crates/bridge" }
+thiserror = "2"
+
+[dev-dependencies]
+axum = "0.8"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
