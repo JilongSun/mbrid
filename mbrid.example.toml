@@ -6,7 +6,7 @@
 # This server has no authentication; keep it on a trusted local interface.
 # Endpoint IDs use lowercase letters, digits and hyphens, starting with a letter.
 # The configured endpoint below is available at /mcp/combined.
-listen = "127.0.0.1:8080"
+listen = "127.0.0.1:8780"
 
 [[upstreams]]
 id = "first"
