@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use mbrid::{BridgeError, CallToolRequestParams, CallToolResponse, Gateway, GatewayError};
+use mbrid_gateway::{BridgeError, CallToolRequestParams, CallToolResponse, Gateway, GatewayError};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinHandle};
 

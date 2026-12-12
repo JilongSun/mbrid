@@ -763,7 +763,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
-name = "mbrid"
+name = "mbrid-bridge"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "rmcp",
+ "thiserror",
+]
+
+[[package]]
+name = "mbrid-gateway"
 version = "0.1.0"
 dependencies = [
  "axum",
@@ -771,15 +780,6 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
-]
-
-[[package]]
-name = "mbrid-bridge"
-version = "0.1.0"
-dependencies = [
- "reqwest",
- "rmcp",
- "thiserror",
 ]
 
 [[package]]
