@@ -1,0 +1,28 @@
+# Copy this file to mbrid.toml, configure it, and run: cargo run -- mbrid.toml
+# This is a local test endpoint for direct tools/call requests.
+# It does not implement tools/list or advertise the tools capability.
+# Only MCP 2026-07-28 is supported; requests need the protocol's HTTP headers
+# and per-request metadata. Browser Origin requests are rejected.
+# This server has no authentication; keep it on a trusted local interface.
+# Endpoint IDs use lowercase letters, digits and hyphens, starting with a letter.
+# The configured endpoint below is available at /mcp/combined.
+listen = "127.0.0.1:8080"
+
+[[upstreams]]
+id = "first"
+uri = "http://127.0.0.1:8769/mcp"
+
+[[upstreams]]
+id = "second"
+uri = "http://127.0.0.1:8770/mcp"
+
+[[endpoints]]
+id = "combined"
+
+[[endpoints.bindings]]
+namespace = "a"
+upstream = "first"
+
+[[endpoints.bindings]]
+namespace = "b"
+upstream = "second"

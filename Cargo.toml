@@ -1,3 +1,23 @@
+[package]
+name = "mbrid"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "A standalone MCP gateway server."
+publish = false
+
 [workspace]
 members = ["crates/bridge", "crates/gateway"]
 resolver = "3"
+
+[dependencies]
+axum = "0.8"
+mbrid-gateway = { path = "crates/gateway" }
+rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+toml = "1"
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false }
+serde_json = "1"
