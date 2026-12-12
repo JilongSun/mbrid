@@ -1,7 +1,10 @@
 use std::{borrow::Cow, sync::Arc};
 
 use axum::Router;
-use mbrid_gateway::{BridgeError, CallToolRequestParams, CallToolResponse, Gateway, GatewayError};
+use mbrid_gateway::{
+    BridgeError, CallToolRequestParams, CallToolResponse, Gateway, GatewayError, ListToolsResult,
+    PaginatedRequestParams,
+};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{Implementation, ProtocolVersion, ServerCapabilities, ServerConfig},
@@ -14,6 +17,7 @@ use rmcp::{
 use crate::config::Config;
 
 #[derive(Clone)]
+/// Adapts one registered Gateway endpoint to rmcp's downstream server contract.
 struct EndpointHandler {
     gateway: Arc<Gateway>,
     endpoint: String,
@@ -21,12 +25,23 @@ struct EndpointHandler {
 
 impl ServerHandler for EndpointHandler {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::default())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("mbrid", env!("CARGO_PKG_VERSION")))
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         Cow::Borrowed(&[ProtocolVersion::V_2026_07_28])
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        self.gateway
+            .list_tools(&self.endpoint, request)
+            .await
+            .map_err(|error| gateway_error(error, "Gateway could not list tools"))
     }
 
     async fn call_tool(
@@ -37,20 +52,30 @@ impl ServerHandler for EndpointHandler {
         self.gateway
             .call_tool(&self.endpoint, request)
             .await
-            .map_err(|error| match error {
-                GatewayError::Bridge(BridgeError::Upstream(error)) => error,
-                GatewayError::Bridge(
-                    BridgeError::InvalidToolName
-                    | BridgeError::UnknownNamespace(_)
-                    | BridgeError::ProgressNotSupported
-                    | BridgeError::InvalidProtocolVersion
-                    | BridgeError::InvalidClientCapabilities,
-                ) => ErrorData::invalid_params(error.to_string(), None),
-                error => {
-                    eprintln!("Gateway call failed: {error}");
-                    ErrorData::internal_error("Gateway could not complete the tool call", None)
-                }
-            })
+            .map_err(|error| gateway_error(error, "Gateway could not complete the tool call"))
+    }
+}
+
+fn gateway_error(error: GatewayError, message: &'static str) -> ErrorData {
+    match error {
+        GatewayError::Bridge(BridgeError::Upstream(error)) => error,
+        GatewayError::Bridge(
+            BridgeError::InvalidToolName
+            | BridgeError::UnknownNamespace(_)
+            | BridgeError::ProgressNotSupported
+            | BridgeError::InvalidProtocolVersion
+            | BridgeError::InvalidClientCapabilities
+            | BridgeError::InvalidListCursor,
+        ) => ErrorData::invalid_params(error.to_string(), None),
+        GatewayError::Bridge(BridgeError::ListUpstream { namespace, source }) => {
+            let message = format!("Could not list tools for namespace: {namespace}");
+            eprintln!("{message}: {source}");
+            ErrorData::internal_error(message, None)
+        }
+        error => {
+            eprintln!("{message}: {error}");
+            ErrorData::internal_error(message, None)
+        }
     }
 }
 
@@ -114,6 +139,14 @@ mod tests {
         Json(request): Json<Value>,
     ) -> Json<Value> {
         requests.lock().unwrap().push(request.clone());
+        if request["method"] == "tools/list" {
+            return Json(json!({
+                "jsonrpc": "2.0", "id": request["id"],
+                "result": {"resultType": "complete", "tools": [{
+                    "name": "lookup", "inputSchema": {"type": "object"}
+                }]}
+            }));
+        }
         if request["params"]["name"] == "error" {
             return Json(json!({
                 "jsonrpc": "2.0", "id": request["id"],
@@ -152,7 +185,7 @@ mod tests {
         let status = response.status();
         let body = response.bytes().await.unwrap();
         assert!(
-            status.is_success() || (method == "tools/list" && status == 404),
+            status.is_success(),
             "{status}: {}",
             String::from_utf8_lossy(&body)
         );
@@ -231,9 +264,6 @@ mod tests {
         assert_eq!(requests_a.lock().unwrap().len(), 1);
         assert_eq!(requests_b.lock().unwrap().len(), 1);
 
-        let response = post_mcp(&client, &url, "tools/list", json!({"_meta": metadata()})).await;
-        assert_eq!(response["error"]["code"], -32601);
-
         let response = post_mcp(&client, &url, "tools/call", call("a__interactive")).await;
         assert_eq!(response["result"]["resultType"], "input_required");
         assert_eq!(response["result"]["requestState"], "opaque-state");
@@ -247,6 +277,23 @@ mod tests {
             json!({"_meta": metadata()}),
         )
         .await;
-        assert!(response["result"]["capabilities"].get("tools").is_none());
+        assert_eq!(
+            response["result"]["supportedVersions"],
+            json!(["2026-07-28"])
+        );
+        assert_eq!(response["result"]["capabilities"], json!({"tools": {}}));
+        assert_eq!(requests_a.lock().unwrap().len(), 2);
+        assert_eq!(requests_b.lock().unwrap().len(), 1);
+
+        let response = post_mcp(&client, &url, "tools/list", json!({"_meta": metadata()})).await;
+        assert_eq!(
+            response["result"]["tools"],
+            json!([
+                {"name": "a__lookup", "inputSchema": {"type": "object"}},
+                {"name": "b__lookup", "inputSchema": {"type": "object"}}
+            ])
+        );
+        assert_eq!(requests_a.lock().unwrap()[2]["method"], "tools/list");
+        assert_eq!(requests_b.lock().unwrap()[1]["method"], "tools/list");
     }
 }

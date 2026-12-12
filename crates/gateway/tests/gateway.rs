@@ -7,7 +7,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use mbrid_gateway::{BridgeError, CallToolRequestParams, CallToolResponse, Gateway, GatewayError};
+use mbrid_gateway::{
+    BridgeError, CallToolRequestParams, CallToolResponse, Gateway, GatewayError,
+    PaginatedRequestParams,
+};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinHandle};
 
@@ -60,6 +63,24 @@ async fn reply(
     if state.unavailable {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))).into_response();
     }
+    if request["method"] == "tools/list" {
+        let mut result = json!({
+            "resultType": "complete",
+            "tools": [{
+                "name": "lookup__more",
+                "description": "Look up an item.",
+                "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}},
+                "_meta": {"example": "retained"}
+            }]
+        });
+        if request["params"]["cursor"] == "" {
+            result["tools"][0]["name"] = json!("another");
+        } else {
+            result["nextCursor"] = json!("");
+        }
+        return Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+            .into_response();
+    }
     if request["params"]["name"] == "redirect" {
         return (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, "/mcp")]).into_response();
     }
@@ -105,6 +126,70 @@ fn gateway(a: &Fixture, b: &Fixture) -> Gateway {
         .register_endpoint("combined", &[("a", "first"), ("b", "second")])
         .unwrap();
     gateway
+}
+
+#[tokio::test]
+async fn list_tools_merges_all_pages_and_only_rewrites_names() {
+    let a = start_fixture(false).await;
+    let b = start_fixture(false).await;
+    let gateway = gateway(&a, &b);
+    let params = serde_json::from_value(json!({"_meta": {"traceparent": "trace"}})).unwrap();
+    let result = gateway.list_tools("combined", Some(params)).await.unwrap();
+
+    assert_eq!(
+        result
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_ref())
+            .collect::<Vec<_>>(),
+        [
+            "a__another",
+            "a__lookup__more",
+            "b__another",
+            "b__lookup__more"
+        ]
+    );
+    assert!(result.next_cursor.is_none());
+    assert_eq!(
+        serde_json::to_value(&result.tools[1]).unwrap(),
+        json!({
+            "name": "a__lookup__more",
+            "description": "Look up an item.",
+            "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}},
+            "_meta": {"example": "retained"}
+        })
+    );
+    for fixture in [&a, &b] {
+        let requests = fixture.state.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].1["params"].get("cursor").is_none());
+        assert_eq!(requests[1].1["params"]["cursor"], "");
+        for (headers, body) in requests.iter() {
+            assert_eq!(headers["mcp-method"], "tools/list");
+            assert_eq!(body["params"]["_meta"]["traceparent"], "trace");
+        }
+    }
+}
+
+#[tokio::test]
+async fn list_tools_rejects_downstream_cursors_and_incomplete_catalogs() {
+    let a = start_fixture(false).await;
+    let b = start_fixture(true).await;
+    let gateway = gateway(&a, &b);
+    let params = PaginatedRequestParams::default().with_cursor(Some("opaque".into()));
+    assert!(matches!(
+        gateway.list_tools("combined", Some(params)).await,
+        Err(GatewayError::Bridge(BridgeError::InvalidListCursor))
+    ));
+    assert!(a.state.requests.lock().unwrap().is_empty());
+    assert!(b.state.requests.lock().unwrap().is_empty());
+
+    assert!(matches!(
+        gateway.list_tools("combined", None).await,
+        Err(GatewayError::Bridge(BridgeError::ListUpstream { namespace, .. })) if namespace == "b"
+    ));
+    assert_eq!(a.state.requests.lock().unwrap().len(), 2);
+    assert_eq!(b.state.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

@@ -1,9 +1,12 @@
 //! A Rust SDK for registering upstreams and aggregate endpoints.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use mbrid_bridge::Aggregate;
-pub use mbrid_bridge::{BridgeError, CallToolRequestParams, CallToolResponse, model};
+pub use mbrid_bridge::{
+    BridgeError, CallToolRequestParams, CallToolResponse, ListToolsResult, PaginatedRequestParams,
+    model,
+};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -52,7 +55,7 @@ impl Gateway {
         if self.endpoints.contains_key(id) {
             return Err(GatewayError::DuplicateEndpoint(id.to_owned()));
         }
-        let mut routes = HashMap::new();
+        let mut routes = BTreeMap::new();
         for &(namespace, upstream) in bindings {
             let mut chars = namespace.chars();
             if !chars.next().is_some_and(|c| c.is_ascii_lowercase())
@@ -72,15 +75,29 @@ impl Gateway {
         Ok(())
     }
 
+    /// List the namespaced tools from all upstreams bound to the endpoint.
+    pub async fn list_tools(
+        &self,
+        endpoint: &str,
+        params: Option<PaginatedRequestParams>,
+    ) -> Result<ListToolsResult, GatewayError> {
+        Ok(self
+            .endpoint(endpoint)?
+            .list_tools(params.unwrap_or_default())
+            .await?)
+    }
+
     pub async fn call_tool(
         &self,
         endpoint: &str,
         params: CallToolRequestParams,
     ) -> Result<CallToolResponse, GatewayError> {
-        let aggregate = self
-            .endpoints
+        Ok(self.endpoint(endpoint)?.call_tool(params).await?)
+    }
+
+    fn endpoint(&self, endpoint: &str) -> Result<&Aggregate, GatewayError> {
+        self.endpoints
             .get(endpoint)
-            .ok_or_else(|| GatewayError::UnknownEndpoint(endpoint.to_owned()))?;
-        Ok(aggregate.call_tool(params).await?)
+            .ok_or_else(|| GatewayError::UnknownEndpoint(endpoint.to_owned()))
     }
 }

@@ -1,8 +1,9 @@
 # Copy this file to mbrid.toml, configure it, and run: cargo run -- mbrid.toml
-# This is a local test endpoint for direct tools/call requests.
-# It does not implement tools/list or advertise the tools capability.
-# Only MCP 2026-07-28 is supported; requests need the protocol's HTTP headers
-# and per-request metadata. Browser Origin requests are rejected.
+# Aggregate endpoints expose server/discover, tools/list, and tools/call.
+# In MCP Inspector v2, select Streamable HTTP and the Modern protocol era.
+# Only MCP 2026-07-28 is supported. Browser Origin requests are rejected.
+# Tool lists require all bound upstreams to respond; prompts and resources
+# are not exposed.
 # This server has no authentication; keep it on a trusted local interface.
 # Endpoint IDs use lowercase letters, digits and hyphens, starting with a letter.
 # The configured endpoint below is available at /mcp/combined.
