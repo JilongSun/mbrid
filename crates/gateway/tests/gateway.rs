@@ -1,4 +1,8 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    num::NonZeroUsize,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -10,7 +14,9 @@ use axum::{
 use mbrid_gateway::{
     BridgeError, CallToolRequestParams, CallToolResponse, Gateway, GatewayError,
     GetPromptRequestParams, GetPromptResponse, PaginatedRequestParams, ReadResourceRequestParams,
-    ReadResourceResponse,
+    ReadResourceResponse, ToolCallEvent, ToolCallEventKind, ToolCallFailureReason,
+    ToolCallFailureStage, ToolCallMode, ToolCallOutcome, ToolCallPayload, ToolCallReceiveError,
+    ToolCallSubscription, UpstreamToolCallReply,
 };
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -209,6 +215,22 @@ async fn reply(
         })
     } else if request["params"]["name"] == "empty" {
         json!({"_meta": {"note": "fixture"}})
+    } else if request["params"]["name"] == "large" {
+        json!({
+            "resultType": "complete",
+            "content": [{"type": "text", "text": "x".repeat(4096)}],
+            "structuredContent": null
+        })
+    } else if request["params"]["name"] == "invalid-link" {
+        json!({
+            "resultType": "complete",
+            "content": [
+                {"type": "resource_link", "uri": "relative/path", "name": "broken", "_meta": {"omitted": "metadata"}},
+                {"type": "image", "data": "YmluYXJ5", "mimeType": "image/png"}
+            ]
+        })
+    } else if request["params"]["name"] == "tool-error" {
+        json!({"resultType": "complete", "content": [], "isError": true})
     } else {
         json!({
             "resultType": "complete",
@@ -225,6 +247,247 @@ async fn reply(
             .into_response();
     }
     (StatusCode::OK, Json(response)).into_response()
+}
+
+async fn call_events(
+    subscription: &mut ToolCallSubscription,
+    count: usize,
+) -> Vec<Arc<ToolCallEvent>> {
+    let mut events = Vec::new();
+    for _ in 0..count {
+        events.push(
+            tokio::time::timeout(Duration::from_secs(2), subscription.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    for pair in events.windows(2) {
+        assert_eq!(pair[0].call_id, pair[1].call_id);
+        assert!(pair[0].elapsed <= pair[1].elapsed);
+    }
+    events
+}
+
+#[tokio::test]
+async fn both_modes_share_observation_phases_and_slow_receivers_do_not_change_calls() {
+    let upstream = start_fixture(false).await;
+    let mut gateway = gateway(&upstream, &upstream);
+    gateway
+        .register_passthrough_endpoint("direct", "second")
+        .unwrap();
+    let baseline = gateway
+        .call_tool("combined", CallToolRequestParams::new("a__linked"))
+        .await
+        .unwrap();
+    let mut fast = gateway.subscribe_tool_calls();
+    let mut slow = gateway.subscribe_tool_calls();
+    for _ in 0..300 {
+        assert!(
+            gateway
+                .call_tool("missing", CallToolRequestParams::new("linked"))
+                .await
+                .is_err()
+        );
+        call_events(&mut fast, 2).await;
+    }
+
+    for (endpoint, name, upstream_id, mode) in [
+        ("combined", "a__linked", "first", ToolCallMode::Aggregate),
+        ("direct", "linked", "second", ToolCallMode::Passthrough),
+    ] {
+        let result = gateway
+            .call_tool(endpoint, CallToolRequestParams::new(name))
+            .await
+            .unwrap();
+        if mode == ToolCallMode::Aggregate {
+            let (CallToolResponse::Complete(baseline), CallToolResponse::Complete(result)) =
+                (&baseline, result)
+            else {
+                panic!("expected tool results")
+            };
+            assert_eq!(
+                serde_json::to_value(baseline).unwrap(),
+                serde_json::to_value(result).unwrap()
+            );
+        }
+        let events = call_events(&mut fast, 4).await;
+        assert!(matches!(&events[0].kind, ToolCallEventKind::CallStarted {
+            endpoint: observed_endpoint, tool_name, mode: Some(observed_mode), arguments: ToolCallPayload::Disabled,
+        } if observed_endpoint == endpoint && tool_name == name && *observed_mode == mode));
+        assert!(
+            matches!(&events[1].kind, ToolCallEventKind::DispatchStarted { target }
+            if target.upstream_id == upstream_id && target.tool_name == "linked")
+        );
+        assert!(matches!(
+            events[2].kind,
+            ToolCallEventKind::UpstreamResponded {
+                reply: UpstreamToolCallReply::Result {
+                    content: ToolCallPayload::Disabled,
+                    structured_content: ToolCallPayload::Disabled,
+                }
+            }
+        ));
+        assert!(matches!(
+            events[3].kind,
+            ToolCallEventKind::CallFinished {
+                outcome: ToolCallOutcome::Complete { is_error: false },
+                ..
+            }
+        ));
+    }
+    assert!(
+        matches!(slow.recv().await, Err(ToolCallReceiveError::Lagged { skipped }) if skipped > 0)
+    );
+    assert!(slow.recv().await.is_ok());
+    let requests = upstream.state.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests
+            .iter()
+            .all(|(_, request)| request["params"]["name"] == "linked")
+    );
+}
+
+#[tokio::test]
+async fn capture_budget_counts_utf8_json_bytes_without_limiting_forwarding() {
+    let upstream = start_fixture(false).await;
+    let mut gateway = gateway(&upstream, &upstream);
+    gateway.set_tool_call_capture_limit(NonZeroUsize::new(64));
+    let mut events = gateway.subscribe_tool_calls();
+
+    for count in [28, 29] {
+        let arguments = json!({"v": "é".repeat(count)});
+        let params =
+            serde_json::from_value(json!({"name": "a__large", "arguments": arguments})).unwrap();
+        let CallToolResponse::Complete(result) =
+            gateway.call_tool("combined", params).await.unwrap()
+        else {
+            panic!("expected tool result")
+        };
+        assert_eq!(
+            serde_json::to_value(result).unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .len(),
+            4096
+        );
+        let seen = call_events(&mut events, 4).await;
+        let ToolCallEventKind::CallStarted {
+            arguments: observed,
+            ..
+        } = &seen[0].kind
+        else {
+            panic!("expected start event")
+        };
+        let json = arguments.to_string();
+        assert_eq!(json.len(), 8 + 2 * count);
+        if count == 28 {
+            assert_eq!(observed, &ToolCallPayload::Captured(json));
+        } else {
+            assert_eq!(observed, &ToolCallPayload::OverLimit);
+        }
+        assert!(
+            matches!(&seen[2].kind, ToolCallEventKind::UpstreamResponded {
+            reply: UpstreamToolCallReply::Result {
+                content: ToolCallPayload::OverLimit,
+                structured_content: ToolCallPayload::Captured(null),
+            }
+        } if null == "null")
+        );
+        assert_eq!(
+            upstream.state.requests.lock().unwrap().last().unwrap().1["params"]["arguments"],
+            arguments
+        );
+    }
+}
+
+#[tokio::test]
+async fn observations_retain_the_upstream_preview_when_result_adaptation_fails() {
+    let upstream = start_fixture(false).await;
+    let mut gateway = gateway(&upstream, &upstream);
+    gateway.set_tool_call_capture_limit(NonZeroUsize::new(1024));
+    let mut events = gateway.subscribe_tool_calls();
+    assert!(matches!(
+        gateway
+            .call_tool("combined", CallToolRequestParams::new("a__invalid-link"))
+            .await,
+        Err(GatewayError::Bridge(
+            BridgeError::InvalidUpstreamResourceUri(_)
+        ))
+    ));
+    let seen = call_events(&mut events, 4).await;
+    assert!(matches!(
+        seen[0].kind,
+        ToolCallEventKind::CallStarted {
+            arguments: ToolCallPayload::Absent,
+            ..
+        }
+    ));
+    let ToolCallEventKind::UpstreamResponded {
+        reply:
+            UpstreamToolCallReply::Result {
+                content: ToolCallPayload::Captured(content),
+                structured_content: ToolCallPayload::Absent,
+            },
+    } = &seen[2].kind
+    else {
+        panic!("expected upstream content")
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(content).unwrap(),
+        json!([
+            {"type":"resource_link", "uri":"relative/path", "name":"broken"},
+            {"type":"binary_omitted"}
+        ])
+    );
+    assert!(matches!(
+        seen[3].kind,
+        ToolCallEventKind::CallFinished {
+            outcome: ToolCallOutcome::GatewayFailed {
+                stage: ToolCallFailureStage::ResponseHandling,
+                reason: ToolCallFailureReason::InvalidUpstreamResourceUri,
+            },
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn observations_distinguish_preparation_failure_from_returned_tool_results() {
+    let upstream = start_fixture(false).await;
+    let gateway = gateway(&upstream, &upstream);
+    let mut events = gateway.subscribe_tool_calls();
+    let params =
+        serde_json::from_value(json!({"name": "a__lookup", "_meta": {"progressToken": 7}}))
+            .unwrap();
+    assert!(gateway.call_tool("combined", params).await.is_err());
+    let seen = call_events(&mut events, 2).await;
+    assert!(matches!(&seen[1].kind, ToolCallEventKind::CallFinished {
+        target: Some(target),
+        outcome: ToolCallOutcome::GatewayFailed {
+            stage: ToolCallFailureStage::RequestPreparation,
+            reason: ToolCallFailureReason::ProgressNotSupported,
+        },
+    } if target.upstream_id == "first" && target.tool_name == "lookup"));
+    assert!(upstream.state.requests.lock().unwrap().is_empty());
+
+    for (name, expected) in [
+        ("a__interactive", ToolCallOutcome::InputRequired),
+        (
+            "a__tool-error",
+            ToolCallOutcome::Complete { is_error: true },
+        ),
+    ] {
+        gateway
+            .call_tool("combined", CallToolRequestParams::new(name))
+            .await
+            .unwrap();
+        let seen = call_events(&mut events, 4).await;
+        assert!(
+            matches!(seen[3].kind, ToolCallEventKind::CallFinished { outcome, .. } if outcome == expected)
+        );
+    }
 }
 
 #[tokio::test]
@@ -836,6 +1099,7 @@ async fn failed_target_does_not_fall_back() {
     let a = start_fixture(true).await;
     let b = start_fixture(false).await;
     let gateway = gateway(&a, &b);
+    let mut events = gateway.subscribe_tool_calls();
     assert!(matches!(
         gateway
             .call_tool("combined", CallToolRequestParams::new("a__tool"))
@@ -844,6 +1108,21 @@ async fn failed_target_does_not_fall_back() {
     ));
     assert_eq!(a.state.requests.lock().unwrap().len(), 1);
     assert!(b.state.requests.lock().unwrap().is_empty());
+    let observed = call_events(&mut events, 3).await;
+    assert!(matches!(
+        observed[1].kind,
+        ToolCallEventKind::DispatchStarted { .. }
+    ));
+    assert!(matches!(
+        observed[2].kind,
+        ToolCallEventKind::CallFinished {
+            outcome: ToolCallOutcome::GatewayFailed {
+                stage: ToolCallFailureStage::UpstreamExchange,
+                reason: ToolCallFailureReason::Transport,
+            },
+            ..
+        }
+    ));
 }
 
 #[tokio::test]

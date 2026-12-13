@@ -20,6 +20,36 @@ use rmcp::{
 
 use crate::BridgeError;
 
+#[derive(Debug)]
+pub struct Upstream {
+    id: String,
+    uri: String,
+}
+
+impl Upstream {
+    pub fn new(id: &str, uri: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            uri: uri.to_owned(),
+        }
+    }
+
+    pub(super) fn uri(&self) -> &str {
+        &self.uri
+    }
+}
+
+pub enum ToolCallStep<'a> {
+    Routed {
+        upstream_id: &'a str,
+        tool_name: &'a str,
+    },
+    DispatchStarted,
+    UpstreamResponded(Result<&'a ServerResult, i32>),
+}
+
+pub type ToolCallObserver<'a> = dyn FnMut(ToolCallStep<'_>) + Send + 'a;
+
 pub(super) fn prepare_meta(meta: &mut Option<RequestMetaObject>) -> Result<(), BridgeError> {
     let meta = meta.get_or_insert_default();
     if meta.0.0.contains_key("progressToken") {
@@ -108,7 +138,7 @@ pub(super) async fn list_page<T: Catalog>(
     mut params: PaginatedRequestParams,
 ) -> Result<T::Result, BridgeError> {
     prepare_meta(&mut params.meta)?;
-    T::result(exchange(uri, T::request(params)).await?)
+    T::result(exchange(uri, T::request(params), None).await?)
 }
 
 pub(super) async fn list<T: Catalog>(
@@ -120,7 +150,7 @@ pub(super) async fn list<T: Catalog>(
         .extensions
         .insert(params.meta.clone().unwrap_or_default());
     let ServerResult::DiscoverResult(discovery) =
-        exchange(uri, ClientRequest::DiscoverRequest(discover)).await?
+        exchange(uri, ClientRequest::DiscoverRequest(discover), None).await?
     else {
         return Err(BridgeError::UnexpectedResponse);
     };
@@ -136,7 +166,7 @@ pub(super) async fn list<T: Catalog>(
 
     let mut items = Vec::new();
     for _ in 0..DEFAULT_LIST_ALL_MAX_PAGES {
-        let (page, cursor) = T::page(exchange(uri, T::request(params.clone())).await?)?;
+        let (page, cursor) = T::page(exchange(uri, T::request(params.clone()), None).await?)?;
         items.extend(page);
         let Some(cursor) = cursor else {
             return Ok(items);
@@ -154,6 +184,7 @@ pub(super) async fn get_prompt(
     match exchange(
         uri,
         ClientRequest::GetPromptRequest(GetPromptRequest::new(params)),
+        None,
     )
     .await?
     {
@@ -171,6 +202,7 @@ pub(super) async fn read_resource(
     match exchange(
         uri,
         ClientRequest::ReadResourceRequest(ReadResourceRequest::new(params)),
+        None,
     )
     .await?
     {
@@ -183,12 +215,17 @@ pub(super) async fn read_resource(
 }
 
 pub(super) async fn call_tool(
-    uri: &str,
+    upstream: &Upstream,
     mut params: CallToolRequestParams,
+    observe: &mut ToolCallObserver<'_>,
 ) -> Result<CallToolResponse, BridgeError> {
+    observe(ToolCallStep::Routed {
+        upstream_id: &upstream.id,
+        tool_name: &params.name,
+    });
     prepare_meta(&mut params.meta)?;
     let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-    match exchange(uri, request).await? {
+    match exchange(upstream.uri(), request, Some(observe)).await? {
         ServerResult::CallToolResult(result) => Ok(CallToolResponse::Complete(result)),
         ServerResult::InputRequiredResult(result) => Ok(CallToolResponse::InputRequired(result)),
         ServerResult::CreateTaskResult(result) => Ok(CallToolResponse::Task(result)),
@@ -222,7 +259,11 @@ pub(super) async fn call_tool(
     }
 }
 
-async fn exchange(uri: &str, request: ClientRequest) -> Result<ServerResult, BridgeError> {
+async fn exchange(
+    uri: &str,
+    request: ClientRequest,
+    mut observe: Option<&mut ToolCallObserver<'_>>,
+) -> Result<ServerResult, BridgeError> {
     let config =
         StreamableHttpClientTransportConfig::with_uri(uri).reinit_on_expired_session(false);
     let client = reqwest::Client::builder()
@@ -232,29 +273,38 @@ async fn exchange(uri: &str, request: ClientRequest) -> Result<ServerResult, Bri
         .map_err(|error| BridgeError::Transport(Box::new(error)))?;
     let mut transport = StreamableHttpClientTransport::with_client(client, config);
     let id = NumberOrString::Number(1);
+    if let Some(observe) = &mut observe {
+        observe(ToolCallStep::DispatchStarted);
+    }
     transport
         .send(ClientJsonRpcMessage::request(request, id.clone()))
         .await
         .map_err(|error| BridgeError::Transport(Box::new(error)))?;
-    let response = transport
-        .receive()
-        .await
-        .ok_or(BridgeError::ConnectionClosed);
-    transport
-        .close()
-        .await
-        .map_err(|error| BridgeError::Transport(Box::new(error)))?;
-
-    match response? {
-        ServerJsonRpcMessage::Response(response) if response.id == id => Ok(response.result),
-        ServerJsonRpcMessage::Error(error)
+    let response = match transport.receive().await {
+        Some(ServerJsonRpcMessage::Response(response)) if response.id == id => Ok(response.result),
+        Some(ServerJsonRpcMessage::Error(error))
             if error.id.as_ref().is_none_or(|value| *value == id) =>
         {
             Err(BridgeError::Upstream(error.error))
         }
-        ServerJsonRpcMessage::Response(_) | ServerJsonRpcMessage::Error(_) => {
+        Some(ServerJsonRpcMessage::Response(_) | ServerJsonRpcMessage::Error(_)) => {
             Err(BridgeError::UnexpectedResponseId)
         }
-        _ => Err(BridgeError::UnexpectedResponse),
+        Some(_) => Err(BridgeError::UnexpectedResponse),
+        None => Err(BridgeError::ConnectionClosed),
+    };
+    if let Some(observe) = observe {
+        match &response {
+            Ok(result) => observe(ToolCallStep::UpstreamResponded(Ok(result))),
+            Err(BridgeError::Upstream(error)) => {
+                observe(ToolCallStep::UpstreamResponded(Err(error.code.0)))
+            }
+            Err(_) => {}
+        }
     }
+    transport
+        .close()
+        .await
+        .map_err(|error| BridgeError::Transport(Box::new(error)))?;
+    response
 }

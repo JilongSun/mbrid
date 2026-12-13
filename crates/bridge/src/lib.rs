@@ -19,6 +19,7 @@ pub use rmcp::model::{
     PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
 };
 use thiserror::Error;
+pub use upstream::{ToolCallObserver, ToolCallStep, Upstream};
 
 #[derive(Debug, Error)]
 pub enum BridgeError {

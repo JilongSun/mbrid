@@ -169,9 +169,16 @@ pub fn router(config: &Config, gateway: Gateway) -> Router {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use axum::{Json, Router, extract::State, routing::post};
+    use mbrid_gateway::{
+        ToolCallEvent, ToolCallEventKind, ToolCallFailureReason, ToolCallFailureStage,
+        ToolCallOutcome, ToolCallSubscription, UpstreamToolCallReply,
+    };
     use serde_json::{Value, json};
     use tokio::{net::TcpListener, task::JoinHandle};
 
@@ -300,6 +307,13 @@ mod tests {
         })
     }
 
+    async fn next_event(events: &mut ToolCallSubscription) -> Arc<ToolCallEvent> {
+        tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn configured_server_routes_calls_and_preserves_upstream_errors() {
         let requests_a = Arc::new(Mutex::new(Vec::new()));
@@ -341,7 +355,9 @@ mod tests {
             a.uri, b.uri
         ))
         .unwrap();
-        let server = start(router(&config, config.gateway().unwrap())).await;
+        let gateway = config.gateway().unwrap();
+        let mut events = gateway.subscribe_tool_calls();
+        let server = start(router(&config, gateway)).await;
         let url = format!("{}/mcp/combined", server.uri);
         let client = reqwest::Client::new();
         let call =
@@ -357,17 +373,56 @@ mod tests {
             requests_b.lock().unwrap()[0]["params"]["arguments"]["query"],
             "hello"
         );
+        for _ in 0..4 {
+            next_event(&mut events).await;
+        }
 
         let response = post_mcp(&client, &url, "tools/call", call("a__error")).await;
         assert_eq!(response["error"]["code"], -32602);
         assert_eq!(response["error"]["data"]["source"], "fixture");
         assert_eq!(requests_a.lock().unwrap().len(), 1);
         assert_eq!(requests_b.lock().unwrap().len(), 1);
+        for _ in 0..2 {
+            next_event(&mut events).await;
+        }
+        let replied = next_event(&mut events).await;
+        assert!(matches!(
+            replied.kind,
+            ToolCallEventKind::UpstreamResponded {
+                reply: UpstreamToolCallReply::RpcError { code: -32602 }
+            }
+        ));
+        let finished = next_event(&mut events).await;
+        assert_eq!(replied.call_id, finished.call_id);
+        assert!(matches!(
+            finished.kind,
+            ToolCallEventKind::CallFinished {
+                outcome: ToolCallOutcome::UpstreamRpcError { code: -32602 },
+                ..
+            }
+        ));
 
         let response = post_mcp(&client, &url, "tools/call", call("unknown__tool")).await;
         assert_eq!(response["error"]["code"], -32602);
         assert_eq!(requests_a.lock().unwrap().len(), 1);
         assert_eq!(requests_b.lock().unwrap().len(), 1);
+        let rejected = next_event(&mut events).await;
+        let finished = next_event(&mut events).await;
+        assert!(matches!(
+            rejected.kind,
+            ToolCallEventKind::CallStarted { .. }
+        ));
+        assert_eq!(rejected.call_id, finished.call_id);
+        assert!(matches!(
+            finished.kind,
+            ToolCallEventKind::CallFinished {
+                target: None,
+                outcome: ToolCallOutcome::GatewayFailed {
+                    stage: ToolCallFailureStage::Routing,
+                    reason: ToolCallFailureReason::UnknownNamespace,
+                },
+            }
+        ));
 
         let response = post_mcp(&client, &url, "tools/call", call("a__interactive")).await;
         assert_eq!(response["result"]["resultType"], "input_required");

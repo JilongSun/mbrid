@@ -9,6 +9,7 @@ use crate::{
     BridgeError, CallToolRequestParams, CallToolResponse, GetPromptRequestParams,
     GetPromptResponse, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
     ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+    ToolCallObserver, Upstream,
     upstream::{self, Catalog},
 };
 
@@ -19,7 +20,7 @@ const NAMESPACE_SEPARATOR: &str = "__";
 /// Reads and calls resolve directly; they do not depend on prior discovery.
 #[derive(Debug)]
 pub struct Aggregate {
-    bindings: BTreeMap<String, String>,
+    bindings: BTreeMap<String, Upstream>,
 }
 
 trait AggregateItem: Catalog {
@@ -89,7 +90,7 @@ impl AggregateItem for ResourceTemplate {
 }
 
 impl Aggregate {
-    pub fn new(bindings: BTreeMap<String, String>) -> Self {
+    pub fn new(bindings: BTreeMap<String, Upstream>) -> Self {
         Self { bindings }
     }
 
@@ -102,14 +103,13 @@ impl Aggregate {
         }
         upstream::prepare_meta(&mut params.meta)?;
         let mut items = Vec::new();
-        for (namespace, uri) in &self.bindings {
-            let upstream_items =
-                upstream::list::<T>(uri, params.clone())
-                    .await
-                    .map_err(|source| BridgeError::ListUpstream {
-                        namespace: namespace.clone(),
-                        source: Box::new(source),
-                    })?;
+        for (namespace, upstream) in &self.bindings {
+            let upstream_items = upstream::list::<T>(upstream.uri(), params.clone())
+                .await
+                .map_err(|source| BridgeError::ListUpstream {
+                    namespace: namespace.clone(),
+                    source: Box::new(source),
+                })?;
             for mut item in upstream_items {
                 item.rewrite(namespace)?;
                 items.push(item);
@@ -169,25 +169,27 @@ impl Aggregate {
         &'a self,
         name: &'b str,
         invalid: BridgeError,
-    ) -> Result<(&'a str, &'a str, &'b str), BridgeError> {
+    ) -> Result<(&'a str, &'a Upstream, &'b str), BridgeError> {
         let (namespace, name) = name
             .split_once(NAMESPACE_SEPARATOR)
             .filter(|(namespace, name)| !namespace.is_empty() && !name.is_empty())
             .ok_or(invalid)?;
-        let (namespace, uri) = self
+        let (namespace, upstream) = self
             .bindings
             .get_key_value(namespace)
             .ok_or_else(|| BridgeError::UnknownNamespace(namespace.to_owned()))?;
-        Ok((namespace, uri, name))
+        Ok((namespace, upstream, name))
     }
 
     pub async fn call_tool(
         &self,
         mut params: CallToolRequestParams,
+        observe: &mut ToolCallObserver<'_>,
     ) -> Result<CallToolResponse, BridgeError> {
-        let (namespace, uri, name) = self.route_name(&params.name, BridgeError::InvalidToolName)?;
+        let (namespace, upstream, name) =
+            self.route_name(&params.name, BridgeError::InvalidToolName)?;
         params.name = name.to_owned().into();
-        let mut response = upstream::call_tool(uri, params).await?;
+        let mut response = upstream::call_tool(upstream, params, observe).await?;
         if let CallToolResponse::Complete(result) = &mut response {
             for content in &mut result.content {
                 rewrite_content(namespace, content)?;
@@ -200,10 +202,10 @@ impl Aggregate {
         &self,
         mut params: GetPromptRequestParams,
     ) -> Result<GetPromptResponse, BridgeError> {
-        let (namespace, uri, name) =
+        let (namespace, upstream, name) =
             self.route_name(&params.name, BridgeError::InvalidPromptName)?;
         params.name = name.to_owned();
-        let mut response = upstream::get_prompt(uri, params).await?;
+        let mut response = upstream::get_prompt(upstream.uri(), params).await?;
         if let GetPromptResponse::Complete(result) = &mut response {
             for message in &mut result.messages {
                 rewrite_content(namespace, &mut message.content)?;
@@ -223,13 +225,13 @@ impl Aggregate {
         if UriStr::new(original).is_err() || UriStr::new(&params.uri).is_err() {
             return Err(BridgeError::InvalidResourceUri);
         }
-        let uri = self
+        let upstream = self
             .bindings
             .get(namespace)
             .ok_or_else(|| BridgeError::UnknownNamespace(namespace.to_owned()))?;
         let namespace = namespace.to_owned();
         params.uri = original.to_owned();
-        let mut response = upstream::read_resource(uri, params).await?;
+        let mut response = upstream::read_resource(upstream.uri(), params).await?;
         if let ReadResourceResponse::Complete(result) = &mut response {
             for content in &mut result.contents {
                 rewrite_resource_contents(&namespace, content)?;

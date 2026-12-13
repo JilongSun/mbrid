@@ -1,13 +1,24 @@
 //! A Rust SDK for registering upstreams and gateway endpoints.
 
-use std::collections::{BTreeMap, HashMap};
+mod observation;
 
-use mbrid_bridge::{Aggregate, Passthrough};
+use std::{
+    collections::{BTreeMap, HashMap},
+    num::NonZeroUsize,
+};
+
+use mbrid_bridge::{Aggregate, Passthrough, ToolCallStep, Upstream};
 pub use mbrid_bridge::{
     BridgeError, CallToolRequestParams, CallToolResponse, GetPromptRequestParams,
     GetPromptResponse, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
     ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
     model,
+};
+use observation::ToolCallEvents;
+pub use observation::{
+    ToolCallEvent, ToolCallEventKind, ToolCallFailureReason, ToolCallFailureStage, ToolCallMode,
+    ToolCallOutcome, ToolCallPayload, ToolCallReceiveError, ToolCallSubscription, ToolCallTarget,
+    UpstreamToolCallReply,
 };
 use thiserror::Error;
 
@@ -34,6 +45,7 @@ pub enum GatewayError {
 pub struct Gateway {
     upstreams: HashMap<String, String>,
     endpoints: HashMap<String, Endpoint>,
+    tool_calls: ToolCallEvents,
 }
 
 /// Routes an endpoint using its registered, immutable mode.
@@ -43,9 +55,47 @@ enum Endpoint {
     Passthrough(Passthrough),
 }
 
+impl Endpoint {
+    fn mode(&self) -> ToolCallMode {
+        match self {
+            Self::Aggregate(_) => ToolCallMode::Aggregate,
+            Self::Passthrough(_) => ToolCallMode::Passthrough,
+        }
+    }
+}
+
 impl Gateway {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Opt in to tool call content capture, limited per diagnostic field by UTF-8 JSON bytes.
+    ///
+    /// `None` (the default) keeps diagnostics metadata-only. Captured arguments and
+    /// results may contain sensitive application data. This never limits MCP forwarding.
+    /// Protocol metadata, continuation state, RPC error data, and binary content blocks
+    /// are not captured.
+    pub fn set_tool_call_capture_limit(&mut self, limit: Option<NonZeroUsize>) {
+        self.tool_calls.capture_limit = limit;
+    }
+
+    /// Subscribe to live tool call observations with a bounded, best-effort buffer.
+    ///
+    /// Subscribers do not participate in forwarding. There is no history or replay.
+    /// A subscription created during a call may receive only its later events.
+    ///
+    /// ```
+    /// use mbrid_gateway::Gateway;
+    /// use std::num::NonZeroUsize;
+    ///
+    /// let mut gateway = Gateway::new();
+    /// gateway.set_tool_call_capture_limit(NonZeroUsize::new(64 * 1024));
+    /// let mut events = gateway.subscribe_tool_calls();
+    /// // Await events.recv() in a consumer task while the gateway handles calls.
+    /// # let _ = &mut events;
+    /// ```
+    pub fn subscribe_tool_calls(&self) -> ToolCallSubscription {
+        self.tool_calls.subscribe()
     }
 
     pub fn register_upstream(&mut self, id: &str, uri: &str) -> Result<(), GatewayError> {
@@ -76,7 +126,10 @@ impl Gateway {
                 .upstreams
                 .get(upstream)
                 .ok_or_else(|| GatewayError::UnknownUpstream(upstream.to_owned()))?;
-            if routes.insert(namespace.to_owned(), uri.clone()).is_some() {
+            if routes
+                .insert(namespace.to_owned(), Upstream::new(upstream, uri))
+                .is_some()
+            {
                 return Err(GatewayError::DuplicateNamespace(namespace.to_owned()));
             }
         }
@@ -100,7 +153,7 @@ impl Gateway {
             .ok_or_else(|| GatewayError::UnknownUpstream(upstream.to_owned()))?;
         self.endpoints.insert(
             id.to_owned(),
-            Endpoint::Passthrough(Passthrough::new(uri.clone())),
+            Endpoint::Passthrough(Passthrough::new(Upstream::new(upstream, uri))),
         );
         Ok(())
     }
@@ -186,10 +239,26 @@ impl Gateway {
         endpoint: &str,
         params: CallToolRequestParams,
     ) -> Result<CallToolResponse, GatewayError> {
-        Ok(match self.endpoint(endpoint)? {
-            Endpoint::Aggregate(endpoint) => endpoint.call_tool(params).await?,
-            Endpoint::Passthrough(endpoint) => endpoint.call_tool(params).await?,
-        })
+        let route = self.endpoint(endpoint);
+        let mut observation = self.tool_calls.start(
+            endpoint,
+            route.as_ref().ok().map(|endpoint| endpoint.mode()),
+            &params,
+        );
+        let mut observe = |step: ToolCallStep<'_>| observation.step(step);
+        let result = match route {
+            Ok(Endpoint::Aggregate(endpoint)) => endpoint
+                .call_tool(params, &mut observe)
+                .await
+                .map_err(GatewayError::from),
+            Ok(Endpoint::Passthrough(endpoint)) => endpoint
+                .call_tool(params, &mut observe)
+                .await
+                .map_err(GatewayError::from),
+            Err(error) => Err(error),
+        };
+        observation.finish(&result);
+        result
     }
 
     fn endpoint(&self, endpoint: &str) -> Result<&Endpoint, GatewayError> {
