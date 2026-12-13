@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use mbrid_bridge::Aggregate;
 pub use mbrid_bridge::{
-    BridgeError, CallToolRequestParams, CallToolResponse, ListToolsResult, PaginatedRequestParams,
+    BridgeError, CallToolRequestParams, CallToolResponse, GetPromptRequestParams,
+    GetPromptResponse, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+    ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
     model,
 };
 use thiserror::Error;
@@ -85,6 +87,60 @@ impl Gateway {
             .endpoint(endpoint)?
             .list_tools(params.unwrap_or_default())
             .await?)
+    }
+
+    /// List the namespaced prompts of the endpoint's supporting upstreams.
+    pub async fn list_prompts(
+        &self,
+        endpoint: &str,
+        params: Option<PaginatedRequestParams>,
+    ) -> Result<ListPromptsResult, GatewayError> {
+        Ok(self
+            .endpoint(endpoint)?
+            .list_prompts(params.unwrap_or_default())
+            .await?)
+    }
+
+    /// List the resources of the endpoint's supporting upstreams.
+    pub async fn list_resources(
+        &self,
+        endpoint: &str,
+        params: Option<PaginatedRequestParams>,
+    ) -> Result<ListResourcesResult, GatewayError> {
+        Ok(self
+            .endpoint(endpoint)?
+            .list_resources(params.unwrap_or_default())
+            .await?)
+    }
+
+    /// List resource templates with namespaced URIs.
+    pub async fn list_resource_templates(
+        &self,
+        endpoint: &str,
+        params: Option<PaginatedRequestParams>,
+    ) -> Result<ListResourceTemplatesResult, GatewayError> {
+        Ok(self
+            .endpoint(endpoint)?
+            .list_resource_templates(params.unwrap_or_default())
+            .await?)
+    }
+
+    /// Get a prompt from its explicitly selected upstream.
+    pub async fn get_prompt(
+        &self,
+        endpoint: &str,
+        params: GetPromptRequestParams,
+    ) -> Result<GetPromptResponse, GatewayError> {
+        Ok(self.endpoint(endpoint)?.get_prompt(params).await?)
+    }
+
+    /// Read a resource from the upstream encoded in its aggregate URI.
+    pub async fn read_resource(
+        &self,
+        endpoint: &str,
+        params: ReadResourceRequestParams,
+    ) -> Result<ReadResourceResponse, GatewayError> {
+        Ok(self.endpoint(endpoint)?.read_resource(params).await?)
     }
 
     pub async fn call_tool(

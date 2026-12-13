@@ -9,7 +9,8 @@ use axum::{
 };
 use mbrid_gateway::{
     BridgeError, CallToolRequestParams, CallToolResponse, Gateway, GatewayError,
-    PaginatedRequestParams,
+    GetPromptRequestParams, GetPromptResponse, PaginatedRequestParams, ReadResourceRequestParams,
+    ReadResourceResponse,
 };
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -18,6 +19,9 @@ use tokio::{net::TcpListener, task::JoinHandle};
 struct FixtureState {
     requests: Arc<Mutex<Vec<(HeaderMap, Value)>>>,
     unavailable: bool,
+    capabilities: Value,
+    fail_lists: bool,
+    paginate_lists: bool,
 }
 
 struct Fixture {
@@ -33,9 +37,29 @@ impl Drop for Fixture {
 }
 
 async fn start_fixture(unavailable: bool) -> Fixture {
+    start_fixture_with_capabilities(
+        unavailable,
+        json!({"tools": {}, "resources": {}, "prompts": {}}),
+    )
+    .await
+}
+
+async fn start_fixture_with_capabilities(unavailable: bool, capabilities: Value) -> Fixture {
+    start_configured_fixture(unavailable, capabilities, false, false).await
+}
+
+async fn start_configured_fixture(
+    unavailable: bool,
+    capabilities: Value,
+    fail_lists: bool,
+    paginate_lists: bool,
+) -> Fixture {
     let state = FixtureState {
         requests: Arc::new(Mutex::new(Vec::new())),
         unavailable,
+        capabilities,
+        fail_lists,
+        paginate_lists,
     };
     let router = Router::new()
         .route("/mcp", post(reply))
@@ -63,6 +87,24 @@ async fn reply(
     if state.unavailable {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))).into_response();
     }
+    if request["method"] == "server/discover" {
+        return Json(json!({
+            "jsonrpc": "2.0", "id": request["id"],
+            "result": {
+                "resultType": "complete", "supportedVersions": ["2026-07-28"],
+                "capabilities": state.capabilities,
+                "ttlMs": 0, "cacheScope": "private"
+            }
+        }))
+        .into_response();
+    }
+    if state.fail_lists && request["method"].as_str().unwrap().ends_with("/list") {
+        return Json(json!({
+            "jsonrpc": "2.0", "id": request["id"],
+            "error": {"code": -32603, "message": "catalog failed"}
+        }))
+        .into_response();
+    }
     if request["method"] == "tools/list" {
         let mut result = json!({
             "resultType": "complete",
@@ -81,6 +123,65 @@ async fn reply(
         return Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
             .into_response();
     }
+    let result = match request["method"].as_str().unwrap() {
+        "prompts/list" => Some(json!({
+            "resultType": "complete", "prompts": [{
+                "name": "review", "description": "Review", "arguments": [{"name": "code", "required": true}]
+            }]
+        })),
+        "resources/list" => Some(json!({
+            "resultType": "complete", "resources": [{
+                "uri": "file:///readme?x=1#section", "name": "readme", "mimeType": "text/plain"
+            }]
+        })),
+        "resources/templates/list" => Some(json!({
+            "resultType": "complete", "resourceTemplates": [{
+                "uriTemplate": "file:///docs/{path}", "name": "docs"
+            }]
+        })),
+        "prompts/get" if request["params"]["name"] == "interactive" => Some(json!({
+            "resultType": "input_required", "requestState": "prompt-state"
+        })),
+        "prompts/get" => Some(json!({
+            "resultType": "complete", "messages": [
+                {"role": "user", "content": {"type": "resource_link", "uri": "file:///readme?x=1#section", "name": "readme"}},
+                {"role": "user", "content": {"type": "resource", "resource": {"uri": "file:///embedded", "text": "embedded"}}}
+            ]
+        })),
+        "resources/read" if request["params"]["uri"] == "file:///interactive" => Some(json!({
+            "resultType": "input_required", "requestState": "resource-state"
+        })),
+        "resources/read" => Some(json!({
+            "resultType": "complete", "contents": [{"uri": request["params"]["uri"], "text": "content"}],
+            "ttlMs": 0, "cacheScope": "private"
+        })),
+        _ => None,
+    };
+    if let Some(mut result) = result {
+        if state.paginate_lists {
+            match request["method"].as_str().unwrap() {
+                "prompts/list" | "resources/list" | "resources/templates/list" => {
+                    if request["params"]["cursor"] == "next" {
+                        match request["method"].as_str().unwrap() {
+                            "prompts/list" => result["prompts"][0]["name"] = json!("second"),
+                            "resources/list" => {
+                                result["resources"][0]["uri"] = json!("file:///second")
+                            }
+                            _ => {
+                                result["resourceTemplates"][0]["uriTemplate"] =
+                                    json!("file:///second/{id}")
+                            }
+                        }
+                    } else {
+                        result["nextCursor"] = json!("next");
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+            .into_response();
+    }
     if request["params"]["name"] == "redirect" {
         return (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, "/mcp")]).into_response();
     }
@@ -93,7 +194,12 @@ async fn reply(
         )
             .into_response();
     }
-    let result = if request["params"]["name"] == "interactive" {
+    let result = if request["params"]["name"] == "linked" {
+        json!({
+            "resultType": "complete",
+            "content": [{"type": "resource_link", "uri": "file:///linked", "name": "linked"}]
+        })
+    } else if request["params"]["name"] == "interactive" {
         json!({
             "resultType": "input_required",
             "requestState": "opaque-state"
@@ -116,6 +222,237 @@ async fn reply(
             .into_response();
     }
     (StatusCode::OK, Json(response)).into_response()
+}
+
+#[tokio::test]
+async fn mixed_capabilities_list_and_route_resources_and_prompts() {
+    let a = start_fixture_with_capabilities(false, json!({"tools": {}})).await;
+    let b = start_fixture_with_capabilities(false, json!({"resources": {}, "prompts": {}})).await;
+    let gateway = gateway(&a, &b);
+    let prompts = gateway.list_prompts("combined", None).await.unwrap();
+    assert_eq!(prompts.prompts.len(), 1);
+    assert_eq!(prompts.prompts[0].name, "b__review");
+    let resources = gateway.list_resources("combined", None).await.unwrap();
+    assert_eq!(resources.resources[0].uri, "b+file:///readme?x=1#section");
+    let templates = gateway
+        .list_resource_templates("combined", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        templates.resource_templates[0].uri_template,
+        "b+file:///docs/{path}"
+    );
+
+    let mut params = GetPromptRequestParams::new("b__review");
+    params.arguments = Some(json!({"code": "hello"}).as_object().unwrap().clone());
+    let GetPromptResponse::Complete(prompt) = gateway.get_prompt("combined", params).await.unwrap()
+    else {
+        panic!("expected prompt")
+    };
+    let content = serde_json::to_value(prompt.messages).unwrap();
+    assert_eq!(content[0]["content"]["uri"], "b+file:///readme?x=1#section");
+    assert_eq!(
+        content[1]["content"]["resource"]["uri"],
+        "b+file:///embedded"
+    );
+    let ReadResourceResponse::Complete(resource) = gateway
+        .read_resource(
+            "combined",
+            ReadResourceRequestParams::new("b+file:///docs/x%20y?x=1#s"),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected resource")
+    };
+    assert_eq!(
+        serde_json::to_value(resource.contents).unwrap()[0]["uri"],
+        "b+file:///docs/x%20y?x=1#s"
+    );
+    let ReadResourceResponse::Complete(resource) = gateway
+        .read_resource(
+            "combined",
+            ReadResourceRequestParams::new("b+custom+scheme://host/x%20y?x=1#s"),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected resource")
+    };
+    assert_eq!(
+        serde_json::to_value(resource.contents).unwrap()[0]["uri"],
+        "b+custom+scheme://host/x%20y?x=1#s"
+    );
+    let a_requests = a.state.requests.lock().unwrap();
+    assert!(
+        a_requests
+            .iter()
+            .all(|(_, body)| body["method"] == "server/discover")
+    );
+    let b_requests = b.state.requests.lock().unwrap();
+    let get = b_requests
+        .iter()
+        .find(|(_, body)| body["method"] == "prompts/get")
+        .unwrap();
+    assert_eq!(get.1["params"]["name"], "review");
+    assert_eq!(get.1["params"]["arguments"]["code"], "hello");
+    let read = b_requests
+        .iter()
+        .find(|(_, body)| body["method"] == "resources/read")
+        .unwrap();
+    assert_eq!(read.1["params"]["uri"], "file:///docs/x%20y?x=1#s");
+    assert_eq!(read.0["mcp-name"], "file:///docs/x%20y?x=1#s");
+}
+
+#[tokio::test]
+async fn direct_reads_and_prompt_gets_preserve_input_required_without_discovery() {
+    let a = start_fixture(false).await;
+    let b = start_fixture(false).await;
+    let gateway = gateway(&a, &b);
+    let prompt = gateway
+        .get_prompt("combined", GetPromptRequestParams::new("b__interactive"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(prompt, GetPromptResponse::InputRequired(result) if result.request_state.as_deref() == Some("prompt-state"))
+    );
+    let resource = gateway
+        .read_resource(
+            "combined",
+            ReadResourceRequestParams::new("b+file:///interactive"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(resource, ReadResourceResponse::InputRequired(result) if result.request_state.as_deref() == Some("resource-state"))
+    );
+    let tool = gateway
+        .call_tool("combined", CallToolRequestParams::new("b__linked"))
+        .await
+        .unwrap();
+    let CallToolResponse::Complete(tool) = tool else {
+        panic!("expected tool response")
+    };
+    assert_eq!(
+        serde_json::to_value(tool.content).unwrap()[0]["uri"],
+        "b+file:///linked"
+    );
+    assert!(a.state.requests.lock().unwrap().is_empty());
+    let requests = b.state.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|(_, body)| body["method"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["prompts/get", "resources/read", "tools/call"]
+    );
+}
+
+#[tokio::test]
+async fn mixed_capabilities_skip_unsupported_tools_and_reject_bad_routes() {
+    let a = start_fixture_with_capabilities(false, json!({"resources": {}})).await;
+    let b = start_fixture_with_capabilities(false, json!({"tools": {}})).await;
+    let gateway = gateway(&a, &b);
+    let tools = gateway.list_tools("combined", None).await.unwrap();
+    assert!(tools.tools.iter().all(|tool| tool.name.starts_with("b__")));
+    assert!(matches!(
+        gateway
+            .read_resource(
+                "combined",
+                ReadResourceRequestParams::new("file:///no-namespace")
+            )
+            .await,
+        Err(GatewayError::Bridge(BridgeError::InvalidResourceUri))
+    ));
+    assert!(matches!(
+        gateway
+            .read_resource(
+                "combined",
+                ReadResourceRequestParams::new("unknown+file:///x")
+            )
+            .await,
+        Err(GatewayError::Bridge(BridgeError::UnknownNamespace(_)))
+    ));
+    for uri in ["b+file:///bad%xx", "b+file:///bad path", "b+relative/path"] {
+        assert!(matches!(
+            gateway
+                .read_resource("combined", ReadResourceRequestParams::new(uri))
+                .await,
+            Err(GatewayError::Bridge(BridgeError::InvalidResourceUri))
+        ));
+    }
+    assert!(matches!(
+        gateway
+            .get_prompt("combined", GetPromptRequestParams::new("review"))
+            .await,
+        Err(GatewayError::Bridge(BridgeError::InvalidPromptName))
+    ));
+    assert!(
+        a.state
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, body)| body["method"] == "server/discover")
+    );
+}
+
+#[tokio::test]
+async fn new_catalogs_collect_all_pages_and_fail_without_partial_results() {
+    let a =
+        start_configured_fixture(false, json!({"resources": {}, "prompts": {}}), false, true).await;
+    let b =
+        start_configured_fixture(false, json!({"resources": {}, "prompts": {}}), true, false).await;
+    let mut gateway = Gateway::new();
+    gateway.register_upstream("first", &a.uri).unwrap();
+    gateway.register_upstream("second", &b.uri).unwrap();
+    gateway
+        .register_endpoint("first", &[("a", "first")])
+        .unwrap();
+    gateway
+        .register_endpoint("both", &[("a", "first"), ("b", "second")])
+        .unwrap();
+
+    assert_eq!(
+        gateway
+            .list_prompts("first", None)
+            .await
+            .unwrap()
+            .prompts
+            .len(),
+        2
+    );
+    assert_eq!(
+        gateway
+            .list_resources("first", None)
+            .await
+            .unwrap()
+            .resources
+            .len(),
+        2
+    );
+    assert_eq!(
+        gateway
+            .list_resource_templates("first", None)
+            .await
+            .unwrap()
+            .resource_templates
+            .len(),
+        2
+    );
+    for result in [
+        gateway.list_prompts("both", None).await.map(|_| ()),
+        gateway.list_resources("both", None).await.map(|_| ()),
+        gateway
+            .list_resource_templates("both", None)
+            .await
+            .map(|_| ()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(GatewayError::Bridge(BridgeError::ListUpstream { namespace, .. })) if namespace == "b"
+        ));
+    }
 }
 
 fn gateway(a: &Fixture, b: &Fixture) -> Gateway {
@@ -161,10 +498,11 @@ async fn list_tools_merges_all_pages_and_only_rewrites_names() {
     );
     for fixture in [&a, &b] {
         let requests = fixture.state.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0].1["params"].get("cursor").is_none());
-        assert_eq!(requests[1].1["params"]["cursor"], "");
-        for (headers, body) in requests.iter() {
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].1["method"], "server/discover");
+        assert!(requests[1].1["params"].get("cursor").is_none());
+        assert_eq!(requests[2].1["params"]["cursor"], "");
+        for (headers, body) in &requests[1..] {
             assert_eq!(headers["mcp-method"], "tools/list");
             assert_eq!(body["params"]["_meta"]["traceparent"], "trace");
         }
@@ -188,7 +526,7 @@ async fn list_tools_rejects_downstream_cursors_and_incomplete_catalogs() {
         gateway.list_tools("combined", None).await,
         Err(GatewayError::Bridge(BridgeError::ListUpstream { namespace, .. })) if namespace == "b"
     ));
-    assert_eq!(a.state.requests.lock().unwrap().len(), 2);
+    assert_eq!(a.state.requests.lock().unwrap().len(), 3);
     assert_eq!(b.state.requests.lock().unwrap().len(), 1);
 }
 

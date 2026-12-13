@@ -7,6 +7,7 @@ description = "MCP protocol bridging and aggregate routing for mbrid."
 publish = false
 
 [dependencies]
+iri-string = "0.7"
 reqwest = { version = "0.13", default-features = false }
 rmcp = { version = "=3.12.1", default-features = false, features = ["client", "reqwest", "transport-streamable-http-client-reqwest"] }
 thiserror = "2"

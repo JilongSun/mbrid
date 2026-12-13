@@ -2,8 +2,10 @@ use std::{borrow::Cow, sync::Arc};
 
 use axum::Router;
 use mbrid_gateway::{
-    BridgeError, CallToolRequestParams, CallToolResponse, Gateway, GatewayError, ListToolsResult,
-    PaginatedRequestParams,
+    BridgeError, CallToolRequestParams, CallToolResponse, Gateway, GatewayError,
+    GetPromptRequestParams, GetPromptResponse, ListPromptsResult, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
+    ReadResourceResponse,
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
@@ -25,8 +27,14 @@ struct EndpointHandler {
 
 impl ServerHandler for EndpointHandler {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("mbrid", env!("CARGO_PKG_VERSION")))
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_prompts()
+                .enable_resources()
+                .build(),
+        )
+        .with_server_info(Implementation::new("mbrid", env!("CARGO_PKG_VERSION")))
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
@@ -54,6 +62,61 @@ impl ServerHandler for EndpointHandler {
             .await
             .map_err(|error| gateway_error(error, "Gateway could not complete the tool call"))
     }
+
+    async fn list_prompts(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        self.gateway
+            .list_prompts(&self.endpoint, request)
+            .await
+            .map_err(|error| gateway_error(error, "Gateway could not list prompts"))
+    }
+
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        self.gateway
+            .list_resources(&self.endpoint, request)
+            .await
+            .map_err(|error| gateway_error(error, "Gateway could not list resources"))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        self.gateway
+            .list_resource_templates(&self.endpoint, request)
+            .await
+            .map_err(|error| gateway_error(error, "Gateway could not list resource templates"))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        self.gateway
+            .get_prompt(&self.endpoint, request)
+            .await
+            .map_err(|error| gateway_error(error, "Gateway could not get prompt"))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        self.gateway
+            .read_resource(&self.endpoint, request)
+            .await
+            .map_err(|error| gateway_error(error, "Gateway could not read resource"))
+    }
 }
 
 fn gateway_error(error: GatewayError, message: &'static str) -> ErrorData {
@@ -61,6 +124,8 @@ fn gateway_error(error: GatewayError, message: &'static str) -> ErrorData {
         GatewayError::Bridge(BridgeError::Upstream(error)) => error,
         GatewayError::Bridge(
             BridgeError::InvalidToolName
+            | BridgeError::InvalidPromptName
+            | BridgeError::InvalidResourceUri
             | BridgeError::UnknownNamespace(_)
             | BridgeError::ProgressNotSupported
             | BridgeError::InvalidProtocolVersion
@@ -68,7 +133,7 @@ fn gateway_error(error: GatewayError, message: &'static str) -> ErrorData {
             | BridgeError::InvalidListCursor,
         ) => ErrorData::invalid_params(error.to_string(), None),
         GatewayError::Bridge(BridgeError::ListUpstream { namespace, source }) => {
-            let message = format!("Could not list tools for namespace: {namespace}");
+            let message = format!("Could not list upstream catalog for namespace: {namespace}");
             eprintln!("{message}: {source}");
             ErrorData::internal_error(message, None)
         }
@@ -139,6 +204,15 @@ mod tests {
         Json(request): Json<Value>,
     ) -> Json<Value> {
         requests.lock().unwrap().push(request.clone());
+        if request["method"] == "server/discover" {
+            return Json(json!({
+                "jsonrpc": "2.0", "id": request["id"],
+                "result": {
+                    "resultType": "complete", "supportedVersions": ["2026-07-28"],
+                    "capabilities": {"tools": {}, "resources": {}, "prompts": {}}, "ttlMs": 0, "cacheScope": "private"
+                }
+            }));
+        }
         if request["method"] == "tools/list" {
             return Json(json!({
                 "jsonrpc": "2.0", "id": request["id"],
@@ -146,6 +220,25 @@ mod tests {
                     "name": "lookup", "inputSchema": {"type": "object"}
                 }]}
             }));
+        }
+        let result = match request["method"].as_str().unwrap() {
+            "prompts/list" => Some(json!({"resultType":"complete", "prompts":[{"name":"review"}]})),
+            "prompts/get" => Some(
+                json!({"resultType":"complete", "messages":[{"role":"user","content":{"type":"resource_link", "uri":"file:///readme","name":"readme"}}]}),
+            ),
+            "resources/list" => Some(
+                json!({"resultType":"complete", "resources":[{"name":"readme","uri":"file:///readme"}]}),
+            ),
+            "resources/templates/list" => Some(
+                json!({"resultType":"complete","resourceTemplates":[{"name":"docs","uriTemplate":"file:///docs/{path}"}]}),
+            ),
+            "resources/read" => Some(
+                json!({"resultType":"complete","contents":[{"uri":request["params"]["uri"],"text":"ok"}],"ttlMs":0,"cacheScope":"private"}),
+            ),
+            _ => None,
+        };
+        if let Some(result) = result {
+            return Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}));
         }
         if request["params"]["name"] == "error" {
             return Json(json!({
@@ -172,7 +265,11 @@ mod tests {
             .header("accept", "application/json, text/event-stream")
             .header("mcp-protocol-version", "2026-07-28")
             .header("mcp-method", method);
-        if let Some(name) = params.get("name").and_then(Value::as_str) {
+        if let Some(name) = params
+            .get("name")
+            .or_else(|| params.get("uri"))
+            .and_then(Value::as_str)
+        {
             request = request.header("mcp-name", name);
         }
         let response = request
@@ -281,7 +378,10 @@ mod tests {
             response["result"]["supportedVersions"],
             json!(["2026-07-28"])
         );
-        assert_eq!(response["result"]["capabilities"], json!({"tools": {}}));
+        assert_eq!(
+            response["result"]["capabilities"],
+            json!({"tools": {}, "resources": {}, "prompts": {}})
+        );
         assert_eq!(requests_a.lock().unwrap().len(), 2);
         assert_eq!(requests_b.lock().unwrap().len(), 1);
 
@@ -293,7 +393,50 @@ mod tests {
                 {"name": "b__lookup", "inputSchema": {"type": "object"}}
             ])
         );
-        assert_eq!(requests_a.lock().unwrap()[2]["method"], "tools/list");
-        assert_eq!(requests_b.lock().unwrap()[1]["method"], "tools/list");
+        assert_eq!(requests_a.lock().unwrap()[2]["method"], "server/discover");
+        assert_eq!(requests_a.lock().unwrap()[3]["method"], "tools/list");
+        assert_eq!(requests_b.lock().unwrap()[1]["method"], "server/discover");
+        assert_eq!(requests_b.lock().unwrap()[2]["method"], "tools/list");
+
+        let prompts = post_mcp(&client, &url, "prompts/list", json!({"_meta":metadata()})).await;
+        assert_eq!(prompts["result"]["prompts"][0]["name"], "a__review");
+        assert_eq!(prompts["result"]["prompts"][1]["name"], "b__review");
+        let prompt = post_mcp(
+            &client,
+            &url,
+            "prompts/get",
+            json!({"name":"b__review","_meta":metadata()}),
+        )
+        .await;
+        assert_eq!(
+            prompt["result"]["messages"][0]["content"]["uri"],
+            "b+file:///readme"
+        );
+        let resources =
+            post_mcp(&client, &url, "resources/list", json!({"_meta":metadata()})).await;
+        assert_eq!(
+            resources["result"]["resources"][1]["uri"],
+            "b+file:///readme"
+        );
+        let templates = post_mcp(
+            &client,
+            &url,
+            "resources/templates/list",
+            json!({"_meta":metadata()}),
+        )
+        .await;
+        assert_eq!(
+            templates["result"]["resourceTemplates"][1]["uriTemplate"],
+            "b+file:///docs/{path}"
+        );
+        let resource = post_mcp(
+            &client,
+            &url,
+            "resources/read",
+            json!({"uri":"b+file:///readme","_meta":metadata()}),
+        )
+        .await;
+        assert_eq!(resource["result"]["contents"][0]["uri"], "b+file:///readme");
+        assert_eq!(resource["result"]["contents"][0]["text"], "ok");
     }
 }

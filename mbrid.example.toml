@@ -1,9 +1,9 @@
 # Copy this file to mbrid.toml, configure it, and run: cargo run -- mbrid.toml
-# Aggregate endpoints expose server/discover, tools/list, and tools/call.
+# Aggregate endpoints expose tools, prompts, and resources.
 # In MCP Inspector v2, select Streamable HTTP and the Modern protocol era.
 # Only MCP 2026-07-28 is supported. Browser Origin requests are rejected.
-# Tool lists require all bound upstreams to respond; prompts and resources
-# are not exposed.
+# Catalogs skip upstreams that do not advertise the requested capability.
+# Discovery and catalog failures are reported; MCP Apps are not supported.
 # This server has no authentication; keep it on a trusted local interface.
 # Endpoint IDs use lowercase letters, digits and hyphens, starting with a letter.
 # The configured endpoint below is available at /mcp/combined.

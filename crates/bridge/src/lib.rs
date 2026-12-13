@@ -12,7 +12,9 @@ mod upstream;
 pub use aggregate::Aggregate;
 use rmcp::model::ErrorData;
 pub use rmcp::model::{
-    self, CallToolRequestParams, CallToolResponse, ListToolsResult, PaginatedRequestParams,
+    self, CallToolRequestParams, CallToolResponse, GetPromptRequestParams, GetPromptResponse,
+    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
+    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
 };
 use thiserror::Error;
 
@@ -28,20 +30,28 @@ pub enum BridgeError {
     InvalidProtocolVersion,
     #[error("invalid client capabilities in request metadata")]
     InvalidClientCapabilities,
-    #[error("the aggregate tool list does not accept a cursor")]
+    #[error("the aggregate list does not accept a cursor")]
     InvalidListCursor,
-    #[error("could not list tools for namespace: {namespace}")]
+    #[error("could not list upstream catalog for namespace: {namespace}")]
     ListUpstream {
         namespace: String,
         #[source]
         source: Box<BridgeError>,
     },
-    #[error("upstream tool list exceeded the {0}-page limit")]
+    #[error("upstream catalog exceeded the {0}-page limit")]
     ListPageLimit(usize),
     #[error("upstream listed a tool with an empty name")]
     EmptyListedToolName,
     #[error("duplicate tool name in aggregate list: {0}")]
     DuplicateListedTool(String),
+    #[error("prompt name must have the form namespace__name")]
+    InvalidPromptName,
+    #[error("resource URI must have the form namespace+scheme:...")]
+    InvalidResourceUri,
+    #[error("upstream returned an invalid resource URI: {0}")]
+    InvalidUpstreamResourceUri(String),
+    #[error("upstream listed an invalid or duplicate {0}")]
+    InvalidCatalogEntry(&'static str),
     #[error("upstream transport failed: {0}")]
     Transport(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("upstream connection closed before a response")]

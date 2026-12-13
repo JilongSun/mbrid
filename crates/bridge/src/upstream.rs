@@ -4,8 +4,12 @@ use rmcp::{
     model::{
         CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult,
         ClientCapabilities, ClientJsonRpcMessage, ClientRequest, DEFAULT_LIST_ALL_MAX_PAGES,
-        ListToolsRequest, MetaObject, NumberOrString, PaginatedRequestParams, ProtocolVersion,
-        RequestMetaObject, ServerJsonRpcMessage, ServerResult, Tool,
+        DiscoverRequest, DiscoverRequestParams, GetPromptRequest, GetPromptRequestParams,
+        GetPromptResponse, ListPromptsRequest, ListResourceTemplatesRequest, ListResourcesRequest,
+        ListToolsRequest, MetaObject, NumberOrString, PaginatedRequestParams, Prompt,
+        ProtocolVersion, ReadResourceRequest, ReadResourceRequestParams, ReadResourceResponse,
+        RequestMetaObject, Resource, ResourceTemplate, ServerCapabilities, ServerJsonRpcMessage,
+        ServerResult, Tool,
     },
     transport::{
         StreamableHttpClientTransport, Transport,
@@ -38,23 +42,125 @@ pub(super) fn prepare_meta(meta: &mut Option<RequestMetaObject>) -> Result<(), B
     Ok(())
 }
 
-pub(super) async fn list_tools(
+pub(super) trait Catalog: Sized {
+    fn supported(capabilities: &ServerCapabilities) -> bool;
+    fn request(params: PaginatedRequestParams) -> ClientRequest;
+    fn page(result: ServerResult) -> Result<(Vec<Self>, Option<String>), BridgeError>;
+}
+
+macro_rules! catalog {
+    ($item:ty, $capability:ident, $request:ident, $variant:ident, $field:ident) => {
+        impl Catalog for $item {
+            fn supported(capabilities: &ServerCapabilities) -> bool {
+                capabilities.$capability.is_some()
+            }
+
+            fn request(params: PaginatedRequestParams) -> ClientRequest {
+                ClientRequest::$request($request::with_param(params))
+            }
+
+            fn page(result: ServerResult) -> Result<(Vec<Self>, Option<String>), BridgeError> {
+                match result {
+                    ServerResult::$variant(page) => Ok((page.$field, page.next_cursor)),
+                    _ => Err(BridgeError::UnexpectedResponse),
+                }
+            }
+        }
+    };
+}
+
+catalog!(Tool, tools, ListToolsRequest, ListToolsResult, tools);
+catalog!(
+    Prompt,
+    prompts,
+    ListPromptsRequest,
+    ListPromptsResult,
+    prompts
+);
+catalog!(
+    Resource,
+    resources,
+    ListResourcesRequest,
+    ListResourcesResult,
+    resources
+);
+catalog!(
+    ResourceTemplate,
+    resources,
+    ListResourceTemplatesRequest,
+    ListResourceTemplatesResult,
+    resource_templates
+);
+
+pub(super) async fn list<T: Catalog>(
     uri: &str,
     mut params: PaginatedRequestParams,
-) -> Result<Vec<Tool>, BridgeError> {
-    let mut tools = Vec::new();
+) -> Result<Vec<T>, BridgeError> {
+    let mut discover = DiscoverRequest::new(DiscoverRequestParams {});
+    discover
+        .extensions
+        .insert(params.meta.clone().unwrap_or_default());
+    let ServerResult::DiscoverResult(discovery) =
+        exchange(uri, ClientRequest::DiscoverRequest(discover)).await?
+    else {
+        return Err(BridgeError::UnexpectedResponse);
+    };
+    if !discovery
+        .supported_versions
+        .contains(&ProtocolVersion::V_2026_07_28)
+    {
+        return Err(BridgeError::InvalidProtocolVersion);
+    }
+    if !T::supported(&discovery.capabilities) {
+        return Ok(Vec::new());
+    }
+
+    let mut items = Vec::new();
     for _ in 0..DEFAULT_LIST_ALL_MAX_PAGES {
-        let request = ClientRequest::ListToolsRequest(ListToolsRequest::with_param(params.clone()));
-        let ServerResult::ListToolsResult(page) = exchange(uri, request).await? else {
-            return Err(BridgeError::UnexpectedResponse);
-        };
-        tools.extend(page.tools);
-        let Some(cursor) = page.next_cursor else {
-            return Ok(tools);
+        let (page, cursor) = T::page(exchange(uri, T::request(params.clone())).await?)?;
+        items.extend(page);
+        let Some(cursor) = cursor else {
+            return Ok(items);
         };
         params.cursor = Some(cursor);
     }
     Err(BridgeError::ListPageLimit(DEFAULT_LIST_ALL_MAX_PAGES))
+}
+
+pub(super) async fn get_prompt(
+    uri: &str,
+    mut params: GetPromptRequestParams,
+) -> Result<GetPromptResponse, BridgeError> {
+    prepare_meta(&mut params.meta)?;
+    match exchange(
+        uri,
+        ClientRequest::GetPromptRequest(GetPromptRequest::new(params)),
+    )
+    .await?
+    {
+        ServerResult::GetPromptResult(result) => Ok(GetPromptResponse::Complete(result)),
+        ServerResult::InputRequiredResult(result) => Ok(GetPromptResponse::InputRequired(result)),
+        _ => Err(BridgeError::UnexpectedResponse),
+    }
+}
+
+pub(super) async fn read_resource(
+    uri: &str,
+    mut params: ReadResourceRequestParams,
+) -> Result<ReadResourceResponse, BridgeError> {
+    prepare_meta(&mut params.meta)?;
+    match exchange(
+        uri,
+        ClientRequest::ReadResourceRequest(ReadResourceRequest::new(params)),
+    )
+    .await?
+    {
+        ServerResult::ReadResourceResult(result) => Ok(ReadResourceResponse::Complete(result)),
+        ServerResult::InputRequiredResult(result) => {
+            Ok(ReadResourceResponse::InputRequired(result))
+        }
+        _ => Err(BridgeError::UnexpectedResponse),
+    }
 }
 
 pub(super) async fn call_tool(
