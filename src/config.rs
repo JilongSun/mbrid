@@ -22,7 +22,18 @@ struct Upstream {
 #[serde(deny_unknown_fields)]
 pub struct Endpoint {
     pub id: String,
-    bindings: Vec<Binding>,
+    #[serde(default)]
+    mode: EndpointMode,
+    bindings: Option<Vec<Binding>>,
+    upstream: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum EndpointMode {
+    #[default]
+    Aggregate,
+    Passthrough,
 }
 
 #[derive(Deserialize)]
@@ -50,12 +61,32 @@ impl Config {
             {
                 return Err(format!("invalid endpoint id: {}", endpoint.id).into());
             }
-            let bindings: Vec<_> = endpoint
-                .bindings
-                .iter()
-                .map(|binding| (binding.namespace.as_str(), binding.upstream.as_str()))
-                .collect();
-            gateway.register_endpoint(&endpoint.id, &bindings)?;
+            match (&endpoint.mode, &endpoint.bindings, &endpoint.upstream) {
+                (EndpointMode::Aggregate, Some(bindings), None) => {
+                    let bindings: Vec<_> = bindings
+                        .iter()
+                        .map(|binding| (binding.namespace.as_str(), binding.upstream.as_str()))
+                        .collect();
+                    gateway.register_endpoint(&endpoint.id, &bindings)?;
+                }
+                (EndpointMode::Passthrough, None, Some(upstream)) => {
+                    gateway.register_passthrough_endpoint(&endpoint.id, upstream)?;
+                }
+                (EndpointMode::Aggregate, _, _) => {
+                    return Err(format!(
+                        "aggregate endpoint {} requires bindings and cannot define upstream",
+                        endpoint.id
+                    )
+                    .into());
+                }
+                (EndpointMode::Passthrough, _, _) => {
+                    return Err(format!(
+                        "passthrough endpoint {} requires one upstream and cannot define bindings",
+                        endpoint.id
+                    )
+                    .into());
+                }
+            }
         }
         Ok(gateway)
     }
@@ -96,5 +127,32 @@ mod tests {
             assert!(config.gateway().is_err());
         }
         assert!(toml::from_str::<Config>(&format!("{template}\nunknown = true")).is_err());
+    }
+
+    #[test]
+    fn passthrough_requires_exactly_one_registered_upstream_and_no_bindings() {
+        let template = r#"
+            listen = "127.0.0.1:0"
+            [[upstreams]]
+            id = "first"
+            uri = "http://127.0.0.1:1/mcp"
+            [[endpoints]]
+            id = "direct"
+            mode = "passthrough"
+            upstream = "first"
+        "#;
+        let config: Config = toml::from_str(template).unwrap();
+        config.gateway().unwrap();
+        for invalid in [
+            template.replace("upstream = \"first\"", "upstream = \"missing\""),
+            template.replace("upstream = \"first\"", ""),
+            format!(
+                "{template}\n[[endpoints.bindings]]\nnamespace = \"a\"\nupstream = \"first\"\n"
+            ),
+            template.replace("mode = \"passthrough\"", "mode = \"aggregate\""),
+        ] {
+            let config: Config = toml::from_str(&invalid).unwrap();
+            assert!(config.gateway().is_err());
+        }
     }
 }

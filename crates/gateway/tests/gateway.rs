@@ -161,6 +161,9 @@ async fn reply(
         if state.paginate_lists {
             match request["method"].as_str().unwrap() {
                 "prompts/list" | "resources/list" | "resources/templates/list" => {
+                    result["_meta"] = json!({"fixture": "preserved"});
+                    result["ttlMs"] = json!(1234);
+                    result["cacheScope"] = json!("private");
                     if request["params"]["cursor"] == "next" {
                         match request["method"].as_str().unwrap() {
                             "prompts/list" => result["prompts"][0]["name"] = json!("second"),
@@ -302,6 +305,198 @@ async fn mixed_capabilities_list_and_route_resources_and_prompts() {
         .unwrap();
     assert_eq!(read.1["params"]["uri"], "file:///docs/x%20y?x=1#s");
     assert_eq!(read.0["mcp-name"], "file:///docs/x%20y?x=1#s");
+}
+
+#[tokio::test]
+async fn passthrough_forwards_each_page_without_discovery_or_rewriting() {
+    let upstream = start_configured_fixture(false, json!({}), false, true).await;
+    let mut gateway = Gateway::new();
+    gateway.register_upstream("first", &upstream.uri).unwrap();
+    gateway
+        .register_passthrough_endpoint("direct", "first")
+        .unwrap();
+
+    let tools = gateway.list_tools("direct", None).await.unwrap();
+    assert_eq!(tools.tools[0].name, "lookup__more");
+    assert_eq!(tools.next_cursor.as_deref(), Some(""));
+    let tools = gateway
+        .list_tools(
+            "direct",
+            Some(PaginatedRequestParams::default().with_cursor(Some("".into()))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tools.tools[0].name, "another");
+    assert!(tools.next_cursor.is_none());
+
+    let prompts = gateway.list_prompts("direct", None).await.unwrap();
+    assert_eq!(prompts.prompts[0].name, "review");
+    assert_eq!(prompts.next_cursor.as_deref(), Some("next"));
+    let response = serde_json::to_value(&prompts).unwrap();
+    assert_eq!(response["_meta"]["fixture"], "preserved");
+    assert_eq!(response["ttlMs"], 1234);
+    assert_eq!(response["cacheScope"], "private");
+    let resources = gateway.list_resources("direct", None).await.unwrap();
+    assert_eq!(resources.resources[0].uri, "file:///readme?x=1#section");
+    assert_eq!(resources.next_cursor.as_deref(), Some("next"));
+    let templates = gateway
+        .list_resource_templates("direct", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        templates.resource_templates[0].uri_template,
+        "file:///docs/{path}"
+    );
+    assert_eq!(templates.next_cursor.as_deref(), Some("next"));
+
+    let cursor = Some(PaginatedRequestParams::default().with_cursor(Some("next".into())));
+    assert_eq!(
+        gateway
+            .list_prompts("direct", cursor.clone())
+            .await
+            .unwrap()
+            .prompts[0]
+            .name,
+        "second"
+    );
+    assert_eq!(
+        gateway
+            .list_resources("direct", cursor.clone())
+            .await
+            .unwrap()
+            .resources[0]
+            .uri,
+        "file:///second"
+    );
+    assert_eq!(
+        gateway
+            .list_resource_templates("direct", cursor)
+            .await
+            .unwrap()
+            .resource_templates[0]
+            .uri_template,
+        "file:///second/{id}"
+    );
+    let requests = upstream.state.requests.lock().unwrap();
+    assert_eq!(requests.len(), 8);
+    assert!(
+        requests
+            .iter()
+            .all(|(_, body)| body["method"] != "server/discover")
+    );
+    assert_eq!(requests[1].1["params"]["cursor"], "");
+    for (_, body) in &requests[5..] {
+        assert_eq!(body["params"]["cursor"], "next");
+    }
+}
+
+#[tokio::test]
+async fn passthrough_preserves_names_resources_and_upstream_errors() {
+    let upstream = start_fixture(false).await;
+    let mut gateway = Gateway::new();
+    gateway.register_upstream("first", &upstream.uri).unwrap();
+    gateway
+        .register_passthrough_endpoint("direct", "first")
+        .unwrap();
+
+    let CallToolResponse::Complete(tool) = gateway
+        .call_tool("direct", CallToolRequestParams::new("linked"))
+        .await
+        .unwrap()
+    else {
+        panic!("expected tool response")
+    };
+    assert_eq!(
+        serde_json::to_value(tool.content).unwrap()[0]["uri"],
+        "file:///linked"
+    );
+    let GetPromptResponse::Complete(prompt) = gateway
+        .get_prompt("direct", GetPromptRequestParams::new("review"))
+        .await
+        .unwrap()
+    else {
+        panic!("expected prompt response")
+    };
+    let messages = serde_json::to_value(prompt.messages).unwrap();
+    assert_eq!(messages[0]["content"]["uri"], "file:///readme?x=1#section");
+    assert_eq!(
+        messages[1]["content"]["resource"]["uri"],
+        "file:///embedded"
+    );
+    let ReadResourceResponse::Complete(resource) = gateway
+        .read_resource("direct", ReadResourceRequestParams::new("file:///readme"))
+        .await
+        .unwrap()
+    else {
+        panic!("expected resource response")
+    };
+    assert_eq!(
+        serde_json::to_value(resource.contents).unwrap()[0]["uri"],
+        "file:///readme"
+    );
+    assert!(matches!(
+        gateway.call_tool("direct", CallToolRequestParams::new("error")).await,
+        Err(GatewayError::Bridge(BridgeError::Upstream(error))) if error.code.0 == -32602
+    ));
+    assert!(matches!(
+        gateway
+            .get_prompt("direct", GetPromptRequestParams::new("interactive"))
+            .await
+            .unwrap(),
+        GetPromptResponse::InputRequired(result) if result.request_state.as_deref() == Some("prompt-state")
+    ));
+    assert!(matches!(
+        gateway
+            .read_resource("direct", ReadResourceRequestParams::new("file:///interactive"))
+            .await
+            .unwrap(),
+        ReadResourceResponse::InputRequired(result) if result.request_state.as_deref() == Some("resource-state")
+    ));
+    let requests = upstream.state.requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    assert_eq!(requests[0].1["params"]["name"], "linked");
+    assert_eq!(requests[1].1["params"]["name"], "review");
+    assert_eq!(requests[2].1["params"]["uri"], "file:///readme");
+}
+
+#[tokio::test]
+async fn passthrough_surfaces_catalog_errors_without_fallback() {
+    let upstream = start_configured_fixture(false, json!({}), true, false).await;
+    let mut gateway = Gateway::new();
+    gateway.register_upstream("first", &upstream.uri).unwrap();
+    gateway
+        .register_passthrough_endpoint("direct", "first")
+        .unwrap();
+    assert!(matches!(
+        gateway.list_resources("direct", None).await,
+        Err(GatewayError::Bridge(BridgeError::Upstream(error))) if error.code.0 == -32603
+    ));
+    let requests = upstream.state.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].1["method"], "resources/list");
+}
+
+#[test]
+fn passthrough_registration_is_atomic_and_shares_endpoint_identity() {
+    let mut gateway = Gateway::new();
+    gateway
+        .register_upstream("first", "http://127.0.0.1:1/mcp")
+        .unwrap();
+    assert!(matches!(
+        gateway.register_passthrough_endpoint("direct", "missing"),
+        Err(GatewayError::UnknownUpstream(_))
+    ));
+    gateway
+        .register_passthrough_endpoint("direct", "first")
+        .unwrap();
+    assert!(matches!(
+        gateway.register_endpoint("direct", &[("a", "first")]),
+        Err(GatewayError::DuplicateEndpoint(_))
+    ));
+    assert!(matches!(
+        gateway.register_passthrough_endpoint("direct", "first"),
+        Err(GatewayError::DuplicateEndpoint(_))
+    ));
 }
 
 #[tokio::test]

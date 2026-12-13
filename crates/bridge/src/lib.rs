@@ -7,9 +7,11 @@
 //! token are rejected.
 
 mod aggregate;
+mod passthrough;
 mod upstream;
 
 pub use aggregate::Aggregate;
+pub use passthrough::Passthrough;
 use rmcp::model::ErrorData;
 pub use rmcp::model::{
     self, CallToolRequestParams, CallToolResponse, GetPromptRequestParams, GetPromptResponse,

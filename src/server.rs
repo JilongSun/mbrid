@@ -214,11 +214,15 @@ mod tests {
             }));
         }
         if request["method"] == "tools/list" {
+            let mut result = json!({"resultType": "complete", "tools": [{
+                "name": "lookup", "inputSchema": {"type": "object"}
+            }]});
+            if request["params"]["cursor"] == "page-2" {
+                result["nextCursor"] = json!("page-3");
+            }
             return Json(json!({
                 "jsonrpc": "2.0", "id": request["id"],
-                "result": {"resultType": "complete", "tools": [{
-                    "name": "lookup", "inputSchema": {"type": "object"}
-                }]}
+                "result": result
             }));
         }
         let result = match request["method"].as_str().unwrap() {
@@ -329,6 +333,10 @@ mod tests {
                 [[endpoints.bindings]]
                 namespace = "b"
                 upstream = "second"
+                [[endpoints]]
+                id = "direct"
+                mode = "passthrough"
+                upstream = "second"
             "#,
             a.uri, b.uri
         ))
@@ -438,5 +446,53 @@ mod tests {
         .await;
         assert_eq!(resource["result"]["contents"][0]["uri"], "b+file:///readme");
         assert_eq!(resource["result"]["contents"][0]["text"], "ok");
+
+        let direct = format!("{}/mcp/direct", server.uri);
+        let before = requests_b.lock().unwrap().len();
+        let discovery = post_mcp(
+            &client,
+            &direct,
+            "server/discover",
+            json!({"_meta": metadata()}),
+        )
+        .await;
+        assert_eq!(
+            discovery["result"]["capabilities"],
+            json!({"tools": {}, "resources": {}, "prompts": {}})
+        );
+        assert_eq!(requests_b.lock().unwrap().len(), before);
+        let page = post_mcp(
+            &client,
+            &direct,
+            "tools/list",
+            json!({"cursor":"page-2", "_meta":metadata()}),
+        )
+        .await;
+        assert_eq!(page["result"]["tools"][0]["name"], "lookup");
+        assert_eq!(page["result"]["nextCursor"], "page-3");
+        let prompt = post_mcp(
+            &client,
+            &direct,
+            "prompts/get",
+            json!({"name":"review", "_meta":metadata()}),
+        )
+        .await;
+        assert_eq!(
+            prompt["result"]["messages"][0]["content"]["uri"],
+            "file:///readme"
+        );
+        let resource = post_mcp(
+            &client,
+            &direct,
+            "resources/read",
+            json!({"uri":"file:///readme", "_meta":metadata()}),
+        )
+        .await;
+        assert_eq!(resource["result"]["contents"][0]["uri"], "file:///readme");
+        let requests = requests_b.lock().unwrap();
+        assert_eq!(requests.len(), before + 3);
+        assert_eq!(requests[before]["params"]["cursor"], "page-2");
+        assert_eq!(requests[before + 1]["params"]["name"], "review");
+        assert_eq!(requests[before + 2]["params"]["uri"], "file:///readme");
     }
 }

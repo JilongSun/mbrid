@@ -1,8 +1,8 @@
-//! A Rust SDK for registering upstreams and aggregate endpoints.
+//! A Rust SDK for registering upstreams and gateway endpoints.
 
 use std::collections::{BTreeMap, HashMap};
 
-use mbrid_bridge::Aggregate;
+use mbrid_bridge::{Aggregate, Passthrough};
 pub use mbrid_bridge::{
     BridgeError, CallToolRequestParams, CallToolResponse, GetPromptRequestParams,
     GetPromptResponse, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
@@ -33,7 +33,14 @@ pub enum GatewayError {
 #[derive(Debug, Default)]
 pub struct Gateway {
     upstreams: HashMap<String, String>,
-    endpoints: HashMap<String, Aggregate>,
+    endpoints: HashMap<String, Endpoint>,
+}
+
+/// Routes an endpoint using its registered, immutable mode.
+#[derive(Debug)]
+enum Endpoint {
+    Aggregate(Aggregate),
+    Passthrough(Passthrough),
 }
 
 impl Gateway {
@@ -73,56 +80,81 @@ impl Gateway {
                 return Err(GatewayError::DuplicateNamespace(namespace.to_owned()));
             }
         }
-        self.endpoints.insert(id.to_owned(), Aggregate::new(routes));
+        self.endpoints
+            .insert(id.to_owned(), Endpoint::Aggregate(Aggregate::new(routes)));
         Ok(())
     }
 
-    /// List the namespaced tools from all upstreams bound to the endpoint.
+    /// Register a single-upstream endpoint without namespacing.
+    pub fn register_passthrough_endpoint(
+        &mut self,
+        id: &str,
+        upstream: &str,
+    ) -> Result<(), GatewayError> {
+        if self.endpoints.contains_key(id) {
+            return Err(GatewayError::DuplicateEndpoint(id.to_owned()));
+        }
+        let uri = self
+            .upstreams
+            .get(upstream)
+            .ok_or_else(|| GatewayError::UnknownUpstream(upstream.to_owned()))?;
+        self.endpoints.insert(
+            id.to_owned(),
+            Endpoint::Passthrough(Passthrough::new(uri.clone())),
+        );
+        Ok(())
+    }
+
+    /// List tools according to the endpoint's routing mode.
     pub async fn list_tools(
         &self,
         endpoint: &str,
         params: Option<PaginatedRequestParams>,
     ) -> Result<ListToolsResult, GatewayError> {
-        Ok(self
-            .endpoint(endpoint)?
-            .list_tools(params.unwrap_or_default())
-            .await?)
+        let params = params.unwrap_or_default();
+        Ok(match self.endpoint(endpoint)? {
+            Endpoint::Aggregate(endpoint) => endpoint.list_tools(params).await?,
+            Endpoint::Passthrough(endpoint) => endpoint.list_tools(params).await?,
+        })
     }
 
-    /// List the namespaced prompts of the endpoint's supporting upstreams.
+    /// List prompts according to the endpoint's routing mode.
     pub async fn list_prompts(
         &self,
         endpoint: &str,
         params: Option<PaginatedRequestParams>,
     ) -> Result<ListPromptsResult, GatewayError> {
-        Ok(self
-            .endpoint(endpoint)?
-            .list_prompts(params.unwrap_or_default())
-            .await?)
+        let params = params.unwrap_or_default();
+        Ok(match self.endpoint(endpoint)? {
+            Endpoint::Aggregate(endpoint) => endpoint.list_prompts(params).await?,
+            Endpoint::Passthrough(endpoint) => endpoint.list_prompts(params).await?,
+        })
     }
 
-    /// List the resources of the endpoint's supporting upstreams.
+    /// List resources according to the endpoint's routing mode.
     pub async fn list_resources(
         &self,
         endpoint: &str,
         params: Option<PaginatedRequestParams>,
     ) -> Result<ListResourcesResult, GatewayError> {
-        Ok(self
-            .endpoint(endpoint)?
-            .list_resources(params.unwrap_or_default())
-            .await?)
+        let params = params.unwrap_or_default();
+        Ok(match self.endpoint(endpoint)? {
+            Endpoint::Aggregate(endpoint) => endpoint.list_resources(params).await?,
+            Endpoint::Passthrough(endpoint) => endpoint.list_resources(params).await?,
+        })
     }
 
-    /// List resource templates with namespaced URIs.
+    /// List resource templates according to the endpoint's routing mode.
     pub async fn list_resource_templates(
         &self,
         endpoint: &str,
         params: Option<PaginatedRequestParams>,
     ) -> Result<ListResourceTemplatesResult, GatewayError> {
-        Ok(self
-            .endpoint(endpoint)?
-            .list_resource_templates(params.unwrap_or_default())
-            .await?)
+        let params = params.unwrap_or_default();
+        Ok(match self.endpoint(endpoint)? {
+            Endpoint::Aggregate(endpoint) => endpoint.list_resource_templates(params).await?,
+            Endpoint::Passthrough(endpoint) => endpoint.list_resource_templates(params).await?,
+        })
     }
 
     /// Get a prompt from its explicitly selected upstream.
@@ -131,16 +163,22 @@ impl Gateway {
         endpoint: &str,
         params: GetPromptRequestParams,
     ) -> Result<GetPromptResponse, GatewayError> {
-        Ok(self.endpoint(endpoint)?.get_prompt(params).await?)
+        Ok(match self.endpoint(endpoint)? {
+            Endpoint::Aggregate(endpoint) => endpoint.get_prompt(params).await?,
+            Endpoint::Passthrough(endpoint) => endpoint.get_prompt(params).await?,
+        })
     }
 
-    /// Read a resource from the upstream encoded in its aggregate URI.
+    /// Read a resource according to the endpoint's routing mode.
     pub async fn read_resource(
         &self,
         endpoint: &str,
         params: ReadResourceRequestParams,
     ) -> Result<ReadResourceResponse, GatewayError> {
-        Ok(self.endpoint(endpoint)?.read_resource(params).await?)
+        Ok(match self.endpoint(endpoint)? {
+            Endpoint::Aggregate(endpoint) => endpoint.read_resource(params).await?,
+            Endpoint::Passthrough(endpoint) => endpoint.read_resource(params).await?,
+        })
     }
 
     pub async fn call_tool(
@@ -148,10 +186,13 @@ impl Gateway {
         endpoint: &str,
         params: CallToolRequestParams,
     ) -> Result<CallToolResponse, GatewayError> {
-        Ok(self.endpoint(endpoint)?.call_tool(params).await?)
+        Ok(match self.endpoint(endpoint)? {
+            Endpoint::Aggregate(endpoint) => endpoint.call_tool(params).await?,
+            Endpoint::Passthrough(endpoint) => endpoint.call_tool(params).await?,
+        })
     }
 
-    fn endpoint(&self, endpoint: &str) -> Result<&Aggregate, GatewayError> {
+    fn endpoint(&self, endpoint: &str) -> Result<&Endpoint, GatewayError> {
         self.endpoints
             .get(endpoint)
             .ok_or_else(|| GatewayError::UnknownEndpoint(endpoint.to_owned()))

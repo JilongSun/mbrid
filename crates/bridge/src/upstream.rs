@@ -5,8 +5,9 @@ use rmcp::{
         CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult,
         ClientCapabilities, ClientJsonRpcMessage, ClientRequest, DEFAULT_LIST_ALL_MAX_PAGES,
         DiscoverRequest, DiscoverRequestParams, GetPromptRequest, GetPromptRequestParams,
-        GetPromptResponse, ListPromptsRequest, ListResourceTemplatesRequest, ListResourcesRequest,
-        ListToolsRequest, MetaObject, NumberOrString, PaginatedRequestParams, Prompt,
+        GetPromptResponse, ListPromptsRequest, ListPromptsResult, ListResourceTemplatesRequest,
+        ListResourceTemplatesResult, ListResourcesRequest, ListResourcesResult, ListToolsRequest,
+        ListToolsResult, MetaObject, NumberOrString, PaginatedRequestParams, Prompt,
         ProtocolVersion, ReadResourceRequest, ReadResourceRequestParams, ReadResourceResponse,
         RequestMetaObject, Resource, ResourceTemplate, ServerCapabilities, ServerJsonRpcMessage,
         ServerResult, Tool,
@@ -43,14 +44,19 @@ pub(super) fn prepare_meta(meta: &mut Option<RequestMetaObject>) -> Result<(), B
 }
 
 pub(super) trait Catalog: Sized {
+    type Result;
+
     fn supported(capabilities: &ServerCapabilities) -> bool;
     fn request(params: PaginatedRequestParams) -> ClientRequest;
+    fn result(result: ServerResult) -> Result<Self::Result, BridgeError>;
     fn page(result: ServerResult) -> Result<(Vec<Self>, Option<String>), BridgeError>;
 }
 
 macro_rules! catalog {
     ($item:ty, $capability:ident, $request:ident, $variant:ident, $field:ident) => {
         impl Catalog for $item {
+            type Result = $variant;
+
             fn supported(capabilities: &ServerCapabilities) -> bool {
                 capabilities.$capability.is_some()
             }
@@ -59,11 +65,16 @@ macro_rules! catalog {
                 ClientRequest::$request($request::with_param(params))
             }
 
-            fn page(result: ServerResult) -> Result<(Vec<Self>, Option<String>), BridgeError> {
+            fn result(result: ServerResult) -> Result<Self::Result, BridgeError> {
                 match result {
-                    ServerResult::$variant(page) => Ok((page.$field, page.next_cursor)),
+                    ServerResult::$variant(page) => Ok(page),
                     _ => Err(BridgeError::UnexpectedResponse),
                 }
+            }
+
+            fn page(result: ServerResult) -> Result<(Vec<Self>, Option<String>), BridgeError> {
+                let page = Self::result(result)?;
+                Ok((page.$field, page.next_cursor))
             }
         }
     };
@@ -91,6 +102,14 @@ catalog!(
     ListResourceTemplatesResult,
     resource_templates
 );
+
+pub(super) async fn list_page<T: Catalog>(
+    uri: &str,
+    mut params: PaginatedRequestParams,
+) -> Result<T::Result, BridgeError> {
+    prepare_meta(&mut params.meta)?;
+    T::result(exchange(uri, T::request(params)).await?)
+}
 
 pub(super) async fn list<T: Catalog>(
     uri: &str,

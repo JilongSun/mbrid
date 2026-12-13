@@ -1,8 +1,10 @@
 # Copy this file to mbrid.toml, configure it, and run: cargo run -- mbrid.toml
-# Aggregate endpoints expose tools, prompts, and resources.
+# Aggregate and passthrough endpoints expose tools, prompts, and resources.
 # In MCP Inspector v2, select Streamable HTTP and the Modern protocol era.
 # Only MCP 2026-07-28 is supported. Browser Origin requests are rejected.
-# Catalogs skip upstreams that do not advertise the requested capability.
+# Aggregate catalogs skip upstreams without the requested capability.
+# Passthrough forwards list pages and operations without discovering the upstream.
+# Endpoint capabilities describe the gateway, not necessarily the upstream.
 # Discovery and catalog failures are reported; MCP Apps are not supported.
 # This server has no authentication; keep it on a trusted local interface.
 # Endpoint IDs use lowercase letters, digits and hyphens, starting with a letter.
@@ -27,3 +29,8 @@ upstream = "first"
 [[endpoints.bindings]]
 namespace = "b"
 upstream = "second"
+
+[[endpoints]]
+id = "direct"
+mode = "passthrough"
+upstream = "first"
