@@ -7,7 +7,18 @@ description = "MCP protocol bridging and aggregate routing for mbrid."
 publish = false
 
 [dependencies]
+base64 = "0.23"
+bytes = "1"
+futures-util = "0.3"
+http-body-util = "0.1"
 iri-string = "0.7"
 reqwest = { version = "0.13", default-features = false }
 rmcp = { version = "=3.12.1", default-features = false, features = ["client", "reqwest", "transport-streamable-http-client-reqwest"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sse-stream = "0.2"
 thiserror = "2"
+
+[dev-dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }

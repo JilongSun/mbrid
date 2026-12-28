@@ -1,12 +1,13 @@
 //! MCP protocol bridging and aggregate routing.
 //!
-//! Tool calls are sent only to their selected upstream. Responses use rmcp's
-//! protocol types, which do not preserve fields unknown to those types.
+//! [`exchange`] preserves the original JSON payloads of a stateless tool call.
+//! The older typed routes only retain fields known to rmcp.
 //! Tool calls requiring `x-mcp-header` parameter headers are not supported.
 //! Progress notifications are not forwarded, so requests carrying a progress
 //! token are rejected.
 
 mod aggregate;
+pub mod exchange;
 mod passthrough;
 mod upstream;
 

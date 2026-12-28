@@ -817,10 +817,19 @@ dependencies = [
 name = "mbrid-bridge"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "base64",
+ "bytes",
+ "futures-util",
+ "http-body-util",
  "iri-string",
  "reqwest",
  "rmcp",
+ "serde",
+ "serde_json",
+ "sse-stream",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
