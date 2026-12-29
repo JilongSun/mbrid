@@ -1,7 +1,7 @@
 use std::{future::ready, io::Write, net::SocketAddr, time::Duration};
 
 use axum::{Json, Router, http::HeaderMap, routing::post};
-use mbrid_gateway::DefinitionError;
+use mbrid::DefinitionError;
 use mbrid_server::{ServerError, run};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;

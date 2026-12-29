@@ -1,9 +1,11 @@
 [package]
-name = "mbrid-gateway"
-version = "0.1.0"
-edition = "2024"
-license = "Apache-2.0"
+name = "mbrid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
 description = "An embeddable SDK for serving and observing MCP exchanges."
+readme = "../../README.md"
 
 [dependencies]
 axum = "0.8"
@@ -16,4 +18,4 @@ url = "2"
 [dev-dependencies]
 reqwest = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }

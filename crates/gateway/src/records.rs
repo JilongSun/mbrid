@@ -9,29 +9,56 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-pub use mbrid_bridge::exchange::Payload as UpstreamReply;
 use serde_json::value::RawValue;
 use thiserror::Error;
 use tokio::sync::Notify;
 
+/// The upstream payload, before any downstream response encoding.
+/// Leave a wildcard arm for future reply kinds.
+///
+/// ```compile_fail,E0004
+/// use mbrid::UpstreamReply;
+/// fn is_error(reply: &UpstreamReply) -> bool {
+///     match reply {
+///         UpstreamReply::Result(_) => false,
+///         UpstreamReply::Error(_) => true,
+///     }
+/// }
+/// ```
+pub use mbrid_bridge::exchange::Payload as UpstreamReply;
+
 /// Unique within the process, even for instances of the same definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct InstanceId(u64);
 
+/// Use the ID from an [`ExchangeSummary`] to look up the corresponding exchange.
+///
+/// ```compile_fail,E0639
+/// use mbrid::{ExchangeId, InstanceId};
+/// fn make_id(instance: InstanceId) -> ExchangeId {
+///     ExchangeId { instance, sequence: 1 }
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct ExchangeId {
     pub instance: InstanceId,
     /// One-based admission order, not completion order or the client's RPC id.
     pub sequence: usize,
 }
 
+/// An admission boundary in one instance, not a timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Mark {
     instance: InstanceId,
     count: usize,
 }
 
+/// Why the gateway could not complete an exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Failure {
     UpstreamHttp(u16),
     UpstreamTimeout,
@@ -44,16 +71,25 @@ pub enum Failure {
 
 /// A gateway outcome does not prove delivery to the client or remote execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Outcome {
     Forwarded,
     ToolError,
-    RpcError { code: i32 },
-    Rejected { code: i32, reason: Arc<str> },
+    #[non_exhaustive]
+    RpcError {
+        code: i32,
+    },
+    #[non_exhaustive]
+    Rejected {
+        code: i32,
+        reason: Arc<str>,
+    },
     Failed(Failure),
 }
 
 /// All durations are measured from admission with a monotonic clock.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ExchangeSummary {
     pub id: ExchangeId,
     pub endpoint: Arc<str>,
@@ -69,13 +105,16 @@ pub struct ExchangeSummary {
 
 /// A point-in-time view. Complete MCP parameters and replies can contain sensitive data.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct Exchange {
     pub summary: ExchangeSummary,
     pub params: Arc<RawValue>,
     pub reply: Option<UpstreamReply>,
 }
 
+/// Invalid window boundaries or a gap in the recorded evidence.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ObservationError {
     #[error("observation marks must belong to this instance")]
     ForeignMark,
@@ -93,6 +132,7 @@ struct Journal {
 
 /// Read access to the instance's in-memory history, including after shutdown.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct Observations(Arc<Journal>);
 
 impl Observations {
@@ -177,6 +217,8 @@ impl Observations {
     }
 }
 
+/// A fixed set of exchanges whose progress can still change.
+#[non_exhaustive]
 pub struct Window {
     observations: Observations,
     range: Range<usize>,

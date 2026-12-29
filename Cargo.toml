@@ -1,14 +1,26 @@
-[package]
-name = "mbrid"
-version = "0.1.0"
-edition = "2024"
-license = "Apache-2.0"
-description = "A standalone MCP gateway server."
-publish = false
-
 [workspace]
 members = ["crates/bridge", "crates/gateway", "crates/server"]
 resolver = "3"
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package]
+name = "mbrid-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "A standalone MCP gateway server."
+
+[[bin]]
+name = "mbrid"
+path = "src/main.rs"
+# Reserve the mbrid documentation path for the SDK.
+doc = false
 
 [dependencies]
 mbrid-server = { path = "crates/server" }

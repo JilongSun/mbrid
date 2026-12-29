@@ -4,7 +4,7 @@ mod config;
 
 use std::{io, net::SocketAddr, path::Path};
 
-use mbrid_gateway::{DefinitionError, MountError, Serving};
+use mbrid::{DefinitionError, MountError, Serving};
 use thiserror::Error;
 use tokio::net::TcpListener;
 

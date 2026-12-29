@@ -2,7 +2,7 @@ use axum::{
     http::{StatusCode, header},
     response::IntoResponse,
 };
-use mbrid_gateway::{Failure, Outcome};
+use mbrid::{Failure, Outcome};
 use reqwest::RequestBuilder;
 use serde_json::{Value, json};
 

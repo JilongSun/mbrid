@@ -23,12 +23,15 @@ use crate::{
 };
 
 /// A listener supplied and driven by the host.
+#[non_exhaustive]
 pub struct Serving {
     listener: TcpListener,
     ready: watch::Sender<Option<Arc<Registry>>>,
     shutdown: oneshot::Receiver<()>,
 }
 
+/// Mount instances and signal shutdown of the associated listener.
+#[non_exhaustive]
 pub struct Controller {
     ready: watch::Receiver<Option<Arc<Registry>>>,
     shutdown: oneshot::Sender<()>,
@@ -63,7 +66,9 @@ impl Serving {
     }
 }
 
+/// A failed mount retains the instance so the host can retry.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum MountError {
     #[error("invalid mount name")]
     InvalidName(GatewayInstance),
@@ -78,7 +83,7 @@ impl Controller {
     /// Failure returns the unmounted instance in the error.
     ///
     /// ```compile_fail,E0382
-    /// use mbrid_gateway::{Controller, GatewayInstance};
+    /// use mbrid::{Controller, GatewayInstance};
     /// async fn mount_twice(controller: &Controller, instance: GatewayInstance) {
     ///     let first = controller.mount("a", instance).await.unwrap();
     ///     let second = controller.mount("b", instance).await.unwrap();
@@ -122,6 +127,7 @@ impl Controller {
 }
 
 /// Control is scoped to the original instance, not to future occupants of its mount.
+#[non_exhaustive]
 pub struct Active {
     registry: Arc<Registry>,
     name: Arc<str>,

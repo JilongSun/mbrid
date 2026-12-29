@@ -786,15 +786,21 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mbrid"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
- "mbrid-server",
+ "axum",
+ "mbrid-bridge",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
  "tokio",
+ "url",
 ]
 
 [[package]]
 name = "mbrid-bridge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "bytes",
@@ -811,25 +817,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "mbrid-gateway"
-version = "0.1.0"
+name = "mbrid-cli"
+version = "0.2.0"
 dependencies = [
- "axum",
- "mbrid-bridge",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror",
+ "mbrid-server",
  "tokio",
- "url",
 ]
 
 [[package]]
 name = "mbrid-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
- "mbrid-gateway",
+ "mbrid",
  "reqwest",
  "serde",
  "serde_json",

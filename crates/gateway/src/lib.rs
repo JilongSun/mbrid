@@ -1,6 +1,5 @@
-//! Host-driven MCP environments at `/mcp/{mount}/{endpoint}`.
-//! Discovery is local. Catalog pages, tool calls, prompts and resources each
-//! go to one upstream. Only `tools/call` is currently recorded in observations.
+#![doc = include_str!("../../../README.md")]
+#![warn(clippy::exhaustive_enums, clippy::exhaustive_structs)]
 
 mod definition;
 mod records;

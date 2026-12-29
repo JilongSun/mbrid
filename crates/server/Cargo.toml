@@ -1,13 +1,13 @@
 [package]
 name = "mbrid-server"
-version = "0.1.0"
-edition = "2024"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
 description = "The standalone host for a single configured mbrid gateway."
-publish = false
 
 [dependencies]
-mbrid-gateway = { path = "../gateway" }
+mbrid = { path = "../gateway" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "macros", "net"] }

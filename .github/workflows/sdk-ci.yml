@@ -24,8 +24,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Build and test the SDK independently
         run: |
-          cargo build --locked -p mbrid-gateway --lib
-          cargo test --locked -p mbrid-gateway
+          cargo build --locked -p mbrid --lib
+          cargo test --locked -p mbrid --lib --tests
+      - name: Compile the README quick start and test SDK documentation
+        run: cargo test --locked -p mbrid --doc
       - name: Lint the workspace
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test the workspace

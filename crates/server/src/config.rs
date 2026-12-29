@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, net::SocketAddr, path::Path, time::Duration};
 
-use mbrid_gateway::{GatewayDefinition, Upstream};
+use mbrid::{GatewayDefinition, Upstream};
 use serde::Deserialize;
 
 use crate::ServerError;

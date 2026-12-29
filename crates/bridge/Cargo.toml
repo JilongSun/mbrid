@@ -1,10 +1,10 @@
 [package]
 name = "mbrid-bridge"
-version = "0.1.0"
-edition = "2024"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
 description = "Stateless MCP protocol exchanges for mbrid."
-publish = false
 
 [dependencies]
 base64 = "0.23"

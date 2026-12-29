@@ -8,6 +8,7 @@ use url::Url;
 use crate::{InstanceId, Observations};
 
 /// All connection settings belong to the definition, not to a mount.
+#[non_exhaustive]
 pub struct Upstream {
     url: String,
     timeout: Duration,
@@ -75,7 +76,9 @@ struct Connection {
     headers: HeaderMap,
 }
 
+/// Invalid configuration or failure to initialize an upstream client.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum DefinitionError {
     #[error("invalid upstream settings for {0}")]
     InvalidUpstream(String),
@@ -97,7 +100,9 @@ pub(crate) fn valid_segment(id: &str) -> bool {
         && bytes.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
+/// Collect upstreams and endpoints in any order, then validate them with [`Self::build`].
 #[derive(Default)]
+#[non_exhaustive]
 pub struct DefinitionBuilder {
     upstreams: Vec<(String, Upstream)>,
     endpoints: Vec<(String, String)>,
@@ -144,6 +149,7 @@ impl DefinitionBuilder {
 }
 
 /// A reusable, validated set of endpoints. Building or instantiating it does not probe servers.
+#[non_exhaustive]
 pub struct GatewayDefinition {
     upstreams: HashMap<String, Connection>,
     endpoints: HashMap<String, String>,
@@ -189,6 +195,7 @@ pub(crate) struct Target {
 }
 
 /// A fresh environment. Mounting takes ownership; only its read handle is cloneable.
+#[non_exhaustive]
 pub struct GatewayInstance {
     pub(crate) endpoints: HashMap<String, Arc<Target>>,
     pub(crate) observations: Observations,

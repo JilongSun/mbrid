@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use mbrid_gateway::{
+use mbrid::{
     Active, Controller, GatewayDefinition, InstanceId, Mark, Observations, Serving, Upstream,
     Window,
 };

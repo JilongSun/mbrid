@@ -1,4 +1,4 @@
-use mbrid_gateway::{Outcome, UpstreamReply};
+use mbrid::{Outcome, UpstreamReply};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -96,10 +96,10 @@ async fn preserves_raw_parameters_results_and_rpc_errors_in_both_directions_and_
                 assert!(reply.result.is_none());
                 assert_eq!(reply.error.unwrap().get(), ERROR);
                 assert_eq!(error.get(), ERROR);
-                assert_eq!(
+                assert!(matches!(
                     detail.summary.outcome,
-                    Some(Outcome::RpcError { code: -32602 })
-                );
+                    Some(Outcome::RpcError { code: -32602, .. })
+                ));
             }
             _ => panic!("wrong reply kind"),
         }

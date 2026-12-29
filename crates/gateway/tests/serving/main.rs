@@ -5,7 +5,7 @@ mod protocol;
 use std::{pin::pin, time::Duration};
 
 use axum::{http::StatusCode, response::IntoResponse};
-use mbrid_gateway::{
+use mbrid::{
     DefinitionError, Failure, GatewayDefinition, MountError, ObservationError, Outcome, Upstream,
     UpstreamReply,
 };

@@ -70,6 +70,7 @@ pub enum ReplyKind {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Payload {
     Result(Arc<RawValue>),
     Error(Arc<RawValue>),
