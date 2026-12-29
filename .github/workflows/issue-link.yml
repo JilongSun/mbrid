@@ -1,0 +1,61 @@
+name: Issue link
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  pull-requests: read
+  issues: read
+
+jobs:
+  issue-link:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the primary issue and design approval
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            // Read current metadata even when rerunning an older check. Do not check out PR code.
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo,
+              pull_number: context.issue.number
+            });
+            const body = (pr.body ?? '').replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+            const links = [];
+            let fence;
+            for (const line of body.split(/\r?\n/)) {
+              // Examples in fenced code blocks are not issue links.
+              const block = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+              if (block) {
+                const [, marker, suffix] = block;
+                if (!fence) fence = marker;
+                else if (marker.startsWith(fence) && !suffix.trim()) fence = undefined;
+                continue;
+              }
+              if (fence) continue;
+              const link = line.match(/^ {0,3}(?:Refs|Closes)[ \t]+#([1-9]\d*)[ \t]*$/);
+              if (link) links.push(Number(link[1]));
+            }
+            if (links.length !== 1 || !Number.isSafeInteger(links[0])) {
+              return core.setFailed('Add exactly one standalone line: Refs #N or Closes #N.');
+            }
+
+            const [number] = links;
+            const { data: issue } = await github.rest.issues.get({
+              ...context.repo,
+              issue_number: number
+            });
+            if (issue.repository_url !== context.payload.repository.url || issue.number !== number) {
+              return core.setFailed('Reference an issue in this repository, not a transferred issue.');
+            }
+            if ('pull_request' in issue) {
+              return core.setFailed(`#${number} is a pull request. Reference an issue instead.`);
+            }
+            if (issue.state !== 'open') {
+              return core.setFailed(`Issue #${number} is not open.`);
+            }
+            if (!issue.labels.some(label => label.name === 'design-accepted')) {
+              return core.setFailed(`Issue #${number} needs the design-accepted label.`);
+            }
+            core.info(`Issue #${number} is open and labeled design-accepted.`);
