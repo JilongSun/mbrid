@@ -1,31 +1,40 @@
-# mbrid
+<h1 align="center">mbrid</h1>
 
-mbrid is a Rust SDK for running a local Model Context Protocol (MCP) gateway inside
-your application. Point an MCP client at the gateway to see which tools it calls,
-inspect requests while they are in flight, and check the upstream replies after
-the client finishes. No log parsing or live subscription is required.
+<p align="center">
+  <img src="https://img.shields.io/badge/version-0.2.0-2563eb" alt="Version 0.2.0" />
+  <img src="https://img.shields.io/badge/MCP-2026--07--28-0f766e" alt="MCP 2026-07-28" />
+  <img src="https://img.shields.io/badge/Rust-edition_2024-b45309?logo=rust&amp;logoColor=white" alt="Rust edition 2024" />
+  <img src="https://img.shields.io/badge/license-Apache--2.0-6554ac" alt="Apache License 2.0" />
+</p>
 
-## Installation
+Built for **Mabrid**, mbrid is a Rust SDK for controlling and observing local
+Model Context Protocol (MCP) test environments. Each gateway endpoint routes to
+one upstream, so clients see the original tool names, resource URIs, and
+pagination cursors.
 
-mbrid is distributed through Git, not crates.io. Add these dependencies to
-your application's `Cargo.toml`. Replace `<full-commit-sha>` with the full SHA
-of a revision that contains the `mbrid` library.
-
-```toml
-[dependencies]
-mbrid = { git = "https://github.com/JilongSun/mbrid.git", rev = "<full-commit-sha>" }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
-```
-
-For a release, use a Git tag instead of a revision (for example,
-`tag = "v0.2.0"` once that tag exists). Keep the application's `Cargo.lock` and
-update the dependency explicitly rather than following a branch.
+Your application can run several instances on one listener, stop each one
+independently, and inspect its tool calls in flight or after shutdown.
+No log parsing or live subscription is required.
 
 ## Quick start
 
-This example exposes one upstream as `library`. It listens on a free loopback port
-and prints a summary of the tool calls when you press Ctrl+C. Save it as
-`src/main.rs` in the application.
+Both examples assume you have an MCP client and an upstream server that support
+stateless Streamable HTTP with MCP `2026-07-28`.
+
+### Embed the SDK and observe tool calls
+
+Add these dependencies to your application's `Cargo.toml`. The SDK is distributed
+through Git, not crates.io. This example pins a specific commit.
+
+```toml
+[dependencies]
+mbrid = { git = "https://github.com/JilongSun/mbrid.git", rev = "784c82a4988ae27c8138e0085229141f6dde7d64" }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+```
+
+Save the following as `src/main.rs`. It creates a gateway instance in Rust
+without a configuration file, exposes one upstream as `library`, and keeps an
+observation handle so you can review the calls after the instance stops.
 
 ```rust no_run
 use std::{error::Error, time::Duration};
@@ -41,6 +50,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .endpoint("library", "books")
         .build()?;
 
+    // Keep the observation handle before mounting transfers ownership.
     let instance = definition.create()?;
     let observations = instance.observations();
     let begin = observations.mark();
@@ -53,6 +63,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("Connect your MCP client to http://{address}/mcp/local/library");
 
     let signal = tokio::signal::ctrl_c().await;
+    // Stop accepting calls before marking the end of the observation window.
     active.request_stop();
     let end = observations.mark();
     active.wait_stopped().await;
@@ -60,6 +71,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     task.await??;
     signal?;
 
+    // The window includes calls that were still in flight at the end mark.
     let calls = observations.between(begin, end)?;
     calls.wait_ready().await?;
     for call in calls.list() {
@@ -75,16 +87,36 @@ Run the application with your upstream's full MCP URL, for example:
 cargo run -- http://127.0.0.1:8769/mcp
 ```
 
-Connect a compatible client to the **printed URL**, call a tool, then press Ctrl+C
-in the application. For example, if a `renew` tool returns `isError: true`, the
-summary shows `renew: Some(ToolError)`. The gateway received a tool-level refusal,
-not a transport failure.
+Connect an MCP client to the **printed URL**, call a tool, then press Ctrl+C
+in the application. If a `renew` tool returns `isError: true`, the summary shows
+`renew: Some(ToolError)`. The tool reported an error; the transport worked.
+
+### Optional: Run the standalone CLI
+
+To forward requests without embedding the SDK, run the CLI from the repository
+root. Pass a TOML configuration file as its only argument:
+
+```sh
+cargo run --locked -- mbrid.example.toml
+```
+
+The example exposes two endpoints. Point your MCP client at the gateway URL,
+not the upstream URL:
+
+| Gateway URL | Upstream URL |
+| --- | --- |
+| `http://127.0.0.1:8780/mcp/local/library` | `http://127.0.0.1:8769/mcp` |
+| `http://127.0.0.1:8780/mcp/local/reference` | `http://127.0.0.1:8770/mcp` |
+
+For other upstreams, edit a copy of `mbrid.example.toml` and pass its path
+instead. Press Ctrl+C to stop accepting requests and drain in-flight work.
+The CLI doesn't print call summaries; use the SDK to inspect observations.
 
 ## Core concepts
 
 - **Definition and instance.** A `GatewayDefinition` validates the configuration
-  locally. Each call to `create()` produces an independent `GatewayInstance`.
-  Each endpoint maps to one upstream, without renaming tools or combining pages.
+  locally. Each call to `create()` reuses those settings but produces an
+  independent `GatewayInstance` with its own observation history.
 - **Serving.** The host supplies the listener and drives `Serving::run`. Mounting
   takes ownership of the instance and exposes `/mcp/{mount}/{endpoint}`.
   `request_stop()` closes admission to that instance; `wait_stopped()` waits for
@@ -97,6 +129,9 @@ not a transport failure.
 
 ## Current limitations
 
+- The SDK does not promise a stable API before 1.0. Public structs and enums
+  are non-exhaustive. Use constructors and builders, include `..` when
+  destructuring records, and leave a wildcard arm when matching enums.
 - Use stateless Streamable HTTP with MCP `2026-07-28`. Discovery describes the
   gateway, not upstream availability. The gateway forwards tool, prompt, and
   resource operations, but records only `tools/call`.
@@ -104,22 +139,7 @@ not a transport failure.
   Requests with a browser `Origin` header or a progress token are rejected.
 - Records stay in memory while the instance or its readers retain them. They can
   contain sensitive business data and do not survive process exit.
-- A notification before the final SSE reply can cause the gateway to miss that
-  reply. An upstream RPC error with a missing or null ID can appear to match
-  the request even when the upstream did not identify it.
 
-## Versioning
-
-The SDK does not promise a stable API before 1.0. Releases use immutable
-`vX.Y.Z` Git tags. For `0.y.z`, compatible changes increment `z`; breaking
-changes increment `y` and reset `z` to zero. Changes to window membership or
-failure classification can break compatibility even when Rust signatures
-stay the same. Breaking releases include migration guidance.
-
-When moving from the 0.1 prototype, depend on `mbrid` and import from `mbrid::`.
-Public SDK structs and enums are non-exhaustive. Use the SDK's constructors and
-builders, include `..` when destructuring records, and leave a wildcard arm when
-matching enums.
 
 ## License
 
