@@ -9,7 +9,7 @@ use std::{
 };
 
 use axum::http::StatusCode;
-use mbrid_bridge::exchange::ToolCall;
+use mbrid_bridge::request::McpRequest;
 use thiserror::Error;
 use tokio::{
     net::TcpListener,
@@ -175,7 +175,7 @@ impl Registry {
         self: &Arc<Self>,
         mount: &str,
         endpoint: &str,
-        call: &ToolCall,
+        request: &McpRequest,
     ) -> Result<Admission, StatusCode> {
         // Selection, admission order and the in-flight lease are one decision
         // relative to both stop and replacement.
@@ -191,10 +191,11 @@ impl Registry {
             .ok_or(StatusCode::NOT_FOUND)?
             .clone();
         slot.in_flight += 1;
-        let record = slot
-            .instance
-            .observations
-            .admit(endpoint, target.id.clone(), call);
+        let record = request.tool_call().map(|(tool, params)| {
+            slot.instance
+                .observations
+                .admit(endpoint, target.id.clone(), tool, params)
+        });
         Ok(Admission {
             record,
             target,
@@ -215,7 +216,7 @@ impl Registry {
 }
 
 struct Admission {
-    record: Recording,
+    record: Option<Recording>,
     target: Arc<Target>,
     _lease: Lease,
 }

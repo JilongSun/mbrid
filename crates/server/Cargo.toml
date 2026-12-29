@@ -1,0 +1,21 @@
+[package]
+name = "mbrid-server"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The standalone host for a single configured mbrid gateway."
+publish = false
+
+[dependencies]
+mbrid-gateway = { path = "../gateway" }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "macros", "net"] }
+toml = "1"
+
+[dev-dependencies]
+axum = "0.8"
+reqwest = { version = "0.13", default-features = false }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "sync", "time"] }

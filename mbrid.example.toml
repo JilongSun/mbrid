@@ -1,36 +1,28 @@
-# Copy this file to mbrid.toml, configure it, and run: cargo run -- mbrid.toml
-# Aggregate and passthrough endpoints expose tools, prompts, and resources.
-# In MCP Inspector v2, select Streamable HTTP and the Modern protocol era.
-# Only MCP 2026-07-28 is supported. Browser Origin requests are rejected.
-# Aggregate catalogs skip upstreams without the requested capability.
-# Passthrough forwards list pages and operations without discovering the upstream.
-# Endpoint capabilities describe the gateway, not necessarily the upstream.
-# Discovery and catalog failures are reported; MCP Apps are not supported.
-# This server has no authentication; keep it on a trusted local interface.
-# Endpoint IDs use lowercase letters, digits and hyphens, starting with a letter.
-# The configured endpoint below is available at /mcp/combined.
+# Run with: cargo run -- mbrid.example.toml
+# Each endpoint forwards to one upstream at /mcp/{mount}/{endpoint}.
+# This example serves /mcp/local/library and /mcp/local/reference.
+# Mount and endpoint IDs start with a lowercase letter and use a-z, 0-9 and hyphens.
+# Use Streamable HTTP with MCP 2026-07-28. Browser Origin requests are rejected.
+# Discovery describes the gateway; it does not check upstream availability.
+# No authentication is provided. Keep the listener on a trusted local interface.
 listen = "127.0.0.1:8780"
+mount = "local"
 
 [[upstreams]]
-id = "first"
+id = "books"
 uri = "http://127.0.0.1:8769/mcp"
+timeout_ms = 10000
+# headers = { "x-tenant" = "example" }
 
 [[upstreams]]
-id = "second"
+id = "docs"
 uri = "http://127.0.0.1:8770/mcp"
+timeout_ms = 10000
 
 [[endpoints]]
-id = "combined"
-
-[[endpoints.bindings]]
-namespace = "a"
-upstream = "first"
-
-[[endpoints.bindings]]
-namespace = "b"
-upstream = "second"
+id = "library"
+upstream = "books"
 
 [[endpoints]]
-id = "direct"
-mode = "passthrough"
-upstream = "first"
+id = "reference"
+upstream = "docs"

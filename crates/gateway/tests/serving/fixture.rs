@@ -138,20 +138,30 @@ impl Host {
         }
     }
 
-    pub fn request(&self, name: &str, args: &str) -> RequestBuilder {
+    pub fn post(&self, method: &str) -> RequestBuilder {
         self.client
             .post(&self.url)
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
-            .header("mcp-method", "tools/call")
-            .header("mcp-name", name)
+            .header("mcp-method", method)
             .header("mcp-protocol-version", "2026-07-28")
             .header("authorization", "Bearer fixture-only")
+    }
+
+    pub fn request(&self, name: &str, args: &str) -> RequestBuilder {
+        self.post("tools/call")
+            .header("mcp-name", name)
             .body(body(name, args))
     }
 
     pub async fn begin_call(&mut self, name: &str, args: &str) -> (Pending, JoinHandle<String>) {
-        let request = self.request(name, args);
+        self.begin_request(self.request(name, args)).await
+    }
+
+    pub async fn begin_request(
+        &mut self,
+        request: RequestBuilder,
+    ) -> (Pending, JoinHandle<String>) {
         let client = tokio::spawn(async move {
             request
                 .send()

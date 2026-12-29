@@ -9,8 +9,9 @@ use axum::{
     routing::post,
 };
 use mbrid_bridge::{
-    exchange::{CallError, ExchangeError, ReplyKind, ToolCall},
-    model::{ErrorCode, ErrorData, JsonRpcError, RequestId},
+    ErrorCode, ErrorData, JsonRpcError, RequestId,
+    exchange::{ExchangeError, ReplyKind},
+    request::{McpRequest, PreparedRequest, RequestError},
 };
 
 use super::Registry;
@@ -83,17 +84,17 @@ async fn handle(
     let bytes = to_bytes(body, MAX_REQUEST_BYTES)
         .await
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-    let call = match ToolCall::parse(bytes) {
-        Ok(call) => call,
+    let request = match McpRequest::parse(bytes) {
+        Ok(request) => request,
         Err(error) => {
             let (id, code, status) = match &error {
-                CallError::Parse => (None, ErrorCode::PARSE_ERROR, StatusCode::BAD_REQUEST),
-                CallError::UnsupportedMethod(id) => (
+                RequestError::Parse => (None, ErrorCode::PARSE_ERROR, StatusCode::BAD_REQUEST),
+                RequestError::UnsupportedMethod(id) => (
                     Some(id.clone()),
                     ErrorCode::METHOD_NOT_FOUND,
                     StatusCode::NOT_FOUND,
                 ),
-                CallError::InvalidParams(id) => (
+                RequestError::InvalidParams(id) => (
                     Some(id.clone()),
                     ErrorCode::INVALID_PARAMS,
                     StatusCode::BAD_REQUEST,
@@ -103,18 +104,19 @@ async fn handle(
             return Ok(rpc_error(id, status, code, error.to_string()));
         }
     };
-    let admission = registry.admit(&mount, &endpoint, &call)?;
+    let admission = registry.admit(&mount, &endpoint, &request)?;
     let record = admission.record;
-    let id = call.id().clone();
-    let prepared = match call.prepare(&parts.headers) {
-        Ok(call) => call,
+    let id = request.id().clone();
+    let prepared = match request.prepare(&parts.headers) {
+        Ok(PreparedRequest::Discover(reply)) => return Ok(Json(reply).into_response()),
+        Ok(PreparedRequest::Forward(request)) => request,
         Err(error) => {
             let (status, code) = match error {
-                CallError::ProgressNotSupported => (StatusCode::OK, ErrorCode::INVALID_PARAMS),
-                CallError::HeaderMismatch(_) => {
+                RequestError::ProgressNotSupported => (StatusCode::OK, ErrorCode::INVALID_PARAMS),
+                RequestError::HeaderMismatch(_) => {
                     (StatusCode::BAD_REQUEST, ErrorCode::HEADER_MISMATCH)
                 }
-                CallError::InvalidProtocolVersion => (
+                RequestError::InvalidProtocolVersion => (
                     StatusCode::BAD_REQUEST,
                     ErrorCode::UNSUPPORTED_PROTOCOL_VERSION,
                 ),
@@ -122,19 +124,25 @@ async fn handle(
             };
             let reason = error.to_string();
             let response = rpc_error(Some(id), status, code, reason.clone());
-            record.finish(Outcome::Rejected {
-                code: code.0,
-                reason: reason.into(),
-            });
+            if let Some(record) = record {
+                record.finish(Outcome::Rejected {
+                    code: code.0,
+                    reason: reason.into(),
+                });
+            }
             return Ok(response);
         }
     };
 
-    record.dispatched();
+    if let Some(record) = &record {
+        record.dispatched();
+    }
     let result = admission.target.http.send(prepared).await;
     let (response, outcome) = match result {
         Ok(reply) => {
-            record.replied(&reply.payload);
+            if let Some(record) = &record {
+                record.replied(&reply.payload);
+            }
             let outcome = match reply.kind {
                 ReplyKind::Result => Outcome::Forwarded,
                 ReplyKind::ToolError => Outcome::ToolError,
@@ -159,7 +167,9 @@ async fn handle(
             failed(id, failure)
         }
     };
-    record.finish(outcome);
+    if let Some(record) = record {
+        record.finish(outcome);
+    }
     Ok(response)
 }
 
@@ -168,7 +178,7 @@ fn failed(id: RequestId, failure: Failure) -> (Response, Outcome) {
         Some(id),
         StatusCode::OK,
         ErrorCode::INTERNAL_ERROR,
-        "Gateway could not complete the tool call".to_owned(),
+        "Gateway could not complete the MCP request".to_owned(),
     );
     (response, Outcome::Failed(failure))
 }

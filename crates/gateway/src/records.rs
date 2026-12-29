@@ -10,7 +10,6 @@ use std::{
 };
 
 pub use mbrid_bridge::exchange::Payload as UpstreamReply;
-use mbrid_bridge::exchange::ToolCall;
 use serde_json::value::RawValue;
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -140,7 +139,13 @@ impl Observations {
         })
     }
 
-    pub(crate) fn admit(&self, endpoint: &str, upstream: Arc<str>, call: &ToolCall) -> Recording {
+    pub(crate) fn admit(
+        &self,
+        endpoint: &str,
+        upstream: Arc<str>,
+        tool: &str,
+        params: Arc<RawValue>,
+    ) -> Recording {
         let mut rows = self.rows();
         let index = rows.len();
         let start = Instant::now();
@@ -152,7 +157,7 @@ impl Observations {
                 },
                 endpoint: Arc::from(endpoint),
                 method: "tools/call",
-                tool: Arc::from(call.name()),
+                tool: Arc::from(tool),
                 upstream,
                 accepted_at: SystemTime::now(),
                 dispatched_after: None,
@@ -160,7 +165,7 @@ impl Observations {
                 duration: None,
                 outcome: None,
             },
-            params: call.params().clone(),
+            params,
             reply: None,
         });
         Recording {

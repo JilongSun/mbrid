@@ -1,51 +1,24 @@
-//! One stateless MCP tool call. Inspect protocol fields without rebuilding
-//! arguments, content blocks or RPC error data from a typed model.
+//! Dispatch a single stateless request and preserve the original MCP reply.
 
 use std::{sync::Arc, time::Duration};
 
-use base64::{Engine, prelude::BASE64_STANDARD};
-use bytes::Bytes;
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, Limited};
 use reqwest::{
     Client, StatusCode, Url,
-    header::{self, HeaderMap, HeaderValue},
+    header::{self, HeaderMap},
 };
-use rmcp::model::{
-    CallToolRequestMethod, ConstString, JsonRpcVersion2_0, ProtocolVersion, RequestId,
-    RequestMetaObject,
-};
-use serde::{Deserialize, Deserializer, Serialize};
+use rmcp::model::{CallToolRequestMethod, ConstString, JsonRpcVersion2_0, RequestId};
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sse_stream::SseStream;
 use thiserror::Error;
 
-const VERSION: ProtocolVersion = ProtocolVersion::V_2026_07_28;
+use crate::{VERSION, present, request::UpstreamRequest};
+
 // Keep the 16 MiB Streamable HTTP response limit. Reject oversized replies
 // rather than returning a partial business value.
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-
-#[derive(Debug, Error)]
-pub enum CallError {
-    #[error("invalid JSON")]
-    Parse,
-    #[error("invalid tools/call request")]
-    InvalidRequest,
-    #[error("unsupported method")]
-    UnsupportedMethod(RequestId),
-    #[error("invalid tools/call parameters")]
-    InvalidParams(RequestId),
-    #[error("missing or mismatched MCP header: {0}")]
-    HeaderMismatch(&'static str),
-    #[error("missing or malformed protocol version")]
-    MissingProtocolVersion,
-    #[error("unsupported protocol version")]
-    InvalidProtocolVersion,
-    #[error("missing or invalid client capabilities")]
-    InvalidClientCapabilities,
-    #[error("progress notifications are not supported")]
-    ProgressNotSupported,
-}
 
 #[derive(Debug, Error)]
 pub enum ExchangeError {
@@ -75,153 +48,6 @@ impl ExchangeError {
             cause = error.source();
         }
         false
-    }
-}
-
-/// A recognizable tool call can be admitted before dispatch validation.
-pub struct ToolCall {
-    id: RequestId,
-    name: String,
-    params: Arc<RawValue>,
-    meta: Option<RequestMetaObject>,
-    body: Bytes,
-}
-
-pub struct PreparedCall {
-    body: Bytes,
-    id: RequestId,
-    name_header: HeaderValue,
-}
-
-#[derive(Deserialize)]
-struct Request {
-    #[serde(rename = "jsonrpc")]
-    _version: JsonRpcVersion2_0,
-    id: RequestId,
-    method: String,
-    params: Option<Box<RawValue>>,
-}
-
-#[derive(Deserialize)]
-struct Params<'a> {
-    name: String,
-    #[serde(borrow, default, deserialize_with = "present")]
-    arguments: Option<&'a RawValue>,
-    #[serde(rename = "_meta")]
-    meta: Option<RequestMetaObject>,
-}
-
-// Keep an explicit JSON null distinct from an absent field.
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(de).map(Some)
-}
-
-impl ToolCall {
-    pub fn id(&self) -> &RequestId {
-        &self.id
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub fn params(&self) -> &Arc<RawValue> {
-        &self.params
-    }
-
-    pub fn parse(body: Bytes) -> Result<Self, CallError> {
-        let request: Request = serde_json::from_slice(&body).map_err(|error| {
-            if error.is_syntax() || error.is_eof() {
-                CallError::Parse
-            } else {
-                CallError::InvalidRequest
-            }
-        })?;
-        // Serde also accepts positional arrays for structs; MCP requires objects.
-        if !body.trim_ascii_start().starts_with(b"{") {
-            return Err(CallError::InvalidRequest);
-        }
-        if request.method != CallToolRequestMethod::VALUE {
-            return Err(CallError::UnsupportedMethod(request.id));
-        }
-        let raw = request
-            .params
-            .filter(|params| params.get().starts_with('{'))
-            .ok_or_else(|| CallError::InvalidParams(request.id.clone()))?;
-        let params: Params = serde_json::from_str(raw.get())
-            .map_err(|_| CallError::InvalidParams(request.id.clone()))?;
-        if params
-            .arguments
-            .is_some_and(|value| !value.get().starts_with('{'))
-        {
-            return Err(CallError::InvalidParams(request.id));
-        }
-        Ok(Self {
-            id: request.id,
-            name: params.name,
-            meta: params.meta,
-            params: raw.into(),
-            body,
-        })
-    }
-
-    pub fn prepare(self, headers: &HeaderMap) -> Result<PreparedCall, CallError> {
-        let version_header = single_header(headers, "mcp-protocol-version")?;
-        let meta = self.meta.ok_or(CallError::MissingProtocolVersion)?;
-        let version = meta
-            .protocol_version()
-            .ok_or(CallError::MissingProtocolVersion)?;
-        if version_header != version.as_str() {
-            return Err(CallError::HeaderMismatch("mcp-protocol-version"));
-        }
-        if version != VERSION {
-            return Err(CallError::InvalidProtocolVersion);
-        }
-        if single_header(headers, "mcp-method")? != CallToolRequestMethod::VALUE {
-            return Err(CallError::HeaderMismatch("mcp-method"));
-        }
-        let name_header = single_header(headers, "mcp-name")?;
-        if !matches_name(name_header, &self.name) {
-            return Err(CallError::HeaderMismatch("mcp-name"));
-        }
-        if meta.client_capabilities().is_none() {
-            return Err(CallError::InvalidClientCapabilities);
-        }
-        if meta.contains_key("progressToken") {
-            return Err(CallError::ProgressNotSupported);
-        }
-
-        Ok(PreparedCall {
-            id: self.id,
-            body: self.body,
-            name_header: name_header.clone(),
-        })
-    }
-}
-
-fn single_header<'a>(
-    headers: &'a HeaderMap,
-    key: &'static str,
-) -> Result<&'a HeaderValue, CallError> {
-    let mut values = headers.get_all(key).iter();
-    match (values.next(), values.next()) {
-        (Some(value), None) => Ok(value),
-        _ => Err(CallError::HeaderMismatch(key)),
-    }
-}
-
-fn matches_name(header: &HeaderValue, expected: &str) -> bool {
-    let Ok(value) = header.to_str() else {
-        return false;
-    };
-    match value
-        .strip_prefix("=?base64?")
-        .and_then(|s| s.strip_suffix("?="))
-    {
-        Some(encoded) => BASE64_STANDARD
-            .decode(encoded)
-            .is_ok_and(|name| name == expected.as_bytes()),
-        None => value == expected,
     }
 }
 
@@ -273,7 +99,7 @@ struct ResultFlags {
 }
 
 impl Reply {
-    fn parse(body: &[u8], id: RequestId) -> Result<Self, ExchangeError> {
+    fn parse(body: &[u8], id: RequestId, method: &str) -> Result<Self, ExchangeError> {
         if !body.trim_ascii_start().starts_with(b"{") {
             return Err(ExchangeError::InvalidResponse);
         }
@@ -285,8 +111,9 @@ impl Reply {
         let (payload, kind) = match (response.result, response.error) {
             (Some(result), None) if response.id.is_some() && result.get().starts_with('{') => {
                 // Classification is not a prerequisite for forwarding an opaque result.
-                let kind = if serde_json::from_str::<ResultFlags>(result.get())
-                    .is_ok_and(|flags| flags.is_error)
+                let kind = if method == CallToolRequestMethod::VALUE
+                    && serde_json::from_str::<ResultFlags>(result.get())
+                        .is_ok_and(|flags| flags.is_error)
                 {
                     ReplyKind::ToolError
                 } else {
@@ -327,25 +154,29 @@ impl HttpUpstream {
         Ok(Self { client, url })
     }
 
-    pub async fn send(&self, call: PreparedCall) -> Result<Reply, ExchangeError> {
-        let response = self
+    pub async fn send(&self, request: UpstreamRequest) -> Result<Reply, ExchangeError> {
+        let mut post = self
             .client
             .post(self.url.clone())
             .header(header::ACCEPT, "application/json, text/event-stream")
             .header(header::CONTENT_TYPE, "application/json")
             .header("mcp-protocol-version", VERSION.as_str())
-            .header("mcp-method", CallToolRequestMethod::VALUE)
-            .header("mcp-name", call.name_header)
-            .body(call.body)
+            .header("mcp-method", request.method.as_str());
+        if let Some(name) = request.name_header {
+            post = post.header("mcp-name", name);
+        }
+        let response = post
+            .body(request.body)
             .send()
             .await
             .map_err(|e| ExchangeError::Transport(e.without_url()))?;
-        Self::read_reply(response, call.id).await
+        Self::read_reply(response, request.id, &request.method).await
     }
 
     async fn read_reply(
         response: reqwest::Response,
         id: RequestId,
+        method: &str,
     ) -> Result<Reply, ExchangeError> {
         let status = response.status();
         let media_type = response
@@ -364,7 +195,7 @@ impl HttpUpstream {
                 .await
                 .map_err(ExchangeError::Read)?
                 .to_bytes();
-            let reply = Reply::parse(&bytes, id);
+            let reply = Reply::parse(&bytes, id, method);
             // Error statuses may carry an actual RPC error, but not a successful result.
             if !status.is_success()
                 && !reply
@@ -383,7 +214,7 @@ impl HttpUpstream {
             while let Some(event) = events.next().await {
                 let event = event.map_err(|e| ExchangeError::Read(Box::new(e)))?;
                 if let Some(data) = event.data.filter(|data| !data.is_empty()) {
-                    return Reply::parse(data.as_bytes(), id);
+                    return Reply::parse(data.as_bytes(), id, method);
                 }
             }
         }
@@ -403,7 +234,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":43,"error":{"code":-32602,"message":"oops"}}"#,
         ] {
             assert!(matches!(
-                Reply::parse(body.as_bytes(), id.clone()),
+                Reply::parse(body.as_bytes(), id.clone(), "tools/call"),
                 Err(ExchangeError::UnexpectedId)
             ));
         }
@@ -414,7 +245,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":42,"error":{"data":{}}}"#,
         ] {
             assert!(matches!(
-                Reply::parse(body.as_bytes(), id.clone()),
+                Reply::parse(body.as_bytes(), id.clone(), "tools/call"),
                 Err(ExchangeError::InvalidResponse)
             ));
         }
@@ -423,7 +254,7 @@ mod tests {
     #[tokio::test]
     async fn distinguishes_http_failure_from_rpc_error() {
         let response = |body| {
-            axum::http::Response::builder()
+            http::Response::builder()
                 .status(503)
                 .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
                 .body(body)
@@ -433,12 +264,14 @@ mod tests {
         let id = RequestId::Number(42);
         for body in ["{}", r#"{"jsonrpc":"2.0","id":42,"result":{}}"#] {
             assert!(matches!(
-                HttpUpstream::read_reply(response(body), id.clone()).await,
+                HttpUpstream::read_reply(response(body), id.clone(), "tools/call").await,
                 Err(ExchangeError::Http(StatusCode::SERVICE_UNAVAILABLE))
             ));
         }
         let error = r#"{"jsonrpc":"2.0","id":42,"error":{"code":-32603,"message":"busy"}}"#;
-        let reply = HttpUpstream::read_reply(response(error), id).await.unwrap();
+        let reply = HttpUpstream::read_reply(response(error), id, "tools/call")
+            .await
+            .unwrap();
         assert_eq!(serde_json::to_string(&reply).unwrap(), error);
     }
 }
