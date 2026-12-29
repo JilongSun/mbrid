@@ -1,13 +1,26 @@
-//! A Rust SDK for registering upstreams and gateway endpoints.
+//! Host-driven MCP environments. [`Serving`] currently accepts and records
+//! `tools/call` at `/mcp/{mount}/{endpoint}`.
 
+mod definition;
 mod observation;
+mod records;
+mod serving;
+
+pub use definition::{
+    DefinitionBuilder, DefinitionError, GatewayDefinition, GatewayInstance, Upstream,
+};
+pub use records::{
+    Exchange, ExchangeId, ExchangeSummary, Failure, InstanceId, Mark, ObservationError,
+    Observations, Outcome, UpstreamReply, Window,
+};
+pub use serving::{Active, Controller, MountError, Serving};
 
 use std::{
     collections::{BTreeMap, HashMap},
     num::NonZeroUsize,
 };
 
-use mbrid_bridge::{Aggregate, Passthrough, ToolCallStep, Upstream};
+use mbrid_bridge::{Aggregate, Passthrough, ToolCallStep, Upstream as BridgeUpstream};
 pub use mbrid_bridge::{
     BridgeError, CallToolRequestParams, CallToolResponse, GetPromptRequestParams,
     GetPromptResponse, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
@@ -127,7 +140,7 @@ impl Gateway {
                 .get(upstream)
                 .ok_or_else(|| GatewayError::UnknownUpstream(upstream.to_owned()))?;
             if routes
-                .insert(namespace.to_owned(), Upstream::new(upstream, uri))
+                .insert(namespace.to_owned(), BridgeUpstream::new(upstream, uri))
                 .is_some()
             {
                 return Err(GatewayError::DuplicateNamespace(namespace.to_owned()));
@@ -153,7 +166,7 @@ impl Gateway {
             .ok_or_else(|| GatewayError::UnknownUpstream(upstream.to_owned()))?;
         self.endpoints.insert(
             id.to_owned(),
-            Endpoint::Passthrough(Passthrough::new(Upstream::new(upstream, uri))),
+            Endpoint::Passthrough(Passthrough::new(BridgeUpstream::new(upstream, uri))),
         );
         Ok(())
     }

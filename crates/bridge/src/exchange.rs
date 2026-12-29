@@ -1,7 +1,7 @@
 //! One stateless MCP tool call. Inspect protocol fields without rebuilding
 //! arguments, content blocks or RPC error data from a typed model.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
@@ -27,11 +27,19 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum CallError {
+    #[error("invalid JSON")]
+    Parse,
     #[error("invalid tools/call request")]
     InvalidRequest,
+    #[error("unsupported method")]
+    UnsupportedMethod(RequestId),
+    #[error("invalid tools/call parameters")]
+    InvalidParams(RequestId),
     #[error("missing or mismatched MCP header: {0}")]
     HeaderMismatch(&'static str),
-    #[error("invalid or unsupported protocol version")]
+    #[error("missing or malformed protocol version")]
+    MissingProtocolVersion,
+    #[error("unsupported protocol version")]
     InvalidProtocolVersion,
     #[error("missing or invalid client capabilities")]
     InvalidClientCapabilities,
@@ -53,22 +61,45 @@ pub enum ExchangeError {
     UnexpectedId,
 }
 
-/// A validated request owns its original body, not the client's HTTP headers.
+impl ExchangeError {
+    pub fn is_timeout(&self) -> bool {
+        // The request deadline also applies while reading a JSON body or SSE event.
+        let mut cause = std::error::Error::source(self);
+        while let Some(error) = cause {
+            if error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)
+            {
+                return true;
+            }
+            cause = error.source();
+        }
+        false
+    }
+}
+
+/// A recognizable tool call can be admitted before dispatch validation.
 pub struct ToolCall {
+    id: RequestId,
+    name: String,
+    params: Arc<RawValue>,
+    meta: Option<RequestMetaObject>,
+    body: Bytes,
+}
+
+pub struct PreparedCall {
     body: Bytes,
     id: RequestId,
     name_header: HeaderValue,
 }
 
 #[derive(Deserialize)]
-struct Request<'a> {
+struct Request {
     #[serde(rename = "jsonrpc")]
     _version: JsonRpcVersion2_0,
     id: RequestId,
-    #[serde(rename = "method")]
-    _method: CallToolRequestMethod,
-    #[serde(borrow)]
-    params: Params<'a>,
+    method: String,
+    params: Option<Box<RawValue>>,
 }
 
 #[derive(Deserialize)]
@@ -77,7 +108,7 @@ struct Params<'a> {
     #[serde(borrow, default, deserialize_with = "present")]
     arguments: Option<&'a RawValue>,
     #[serde(rename = "_meta")]
-    meta: RequestMetaObject,
+    meta: Option<RequestMetaObject>,
 }
 
 // Keep an explicit JSON null distinct from an absent field.
@@ -86,41 +117,83 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Opti
 }
 
 impl ToolCall {
-    pub fn parse(headers: &HeaderMap, body: Bytes) -> Result<Self, CallError> {
-        let request: Request =
-            serde_json::from_slice(&body).map_err(|_| CallError::InvalidRequest)?;
-        let params = request.params;
+    pub fn id(&self) -> &RequestId {
+        &self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn params(&self) -> &Arc<RawValue> {
+        &self.params
+    }
+
+    pub fn parse(body: Bytes) -> Result<Self, CallError> {
+        let request: Request = serde_json::from_slice(&body).map_err(|error| {
+            if error.is_syntax() || error.is_eof() {
+                CallError::Parse
+            } else {
+                CallError::InvalidRequest
+            }
+        })?;
+        // Serde also accepts positional arrays for structs; MCP requires objects.
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(CallError::InvalidRequest);
+        }
+        if request.method != CallToolRequestMethod::VALUE {
+            return Err(CallError::UnsupportedMethod(request.id));
+        }
+        let raw = request
+            .params
+            .filter(|params| params.get().starts_with('{'))
+            .ok_or_else(|| CallError::InvalidParams(request.id.clone()))?;
+        let params: Params = serde_json::from_str(raw.get())
+            .map_err(|_| CallError::InvalidParams(request.id.clone()))?;
         if params
             .arguments
             .is_some_and(|value| !value.get().starts_with('{'))
         {
-            return Err(CallError::InvalidRequest);
-        }
-        if params.meta.protocol_version() != Some(VERSION) {
-            return Err(CallError::InvalidProtocolVersion);
-        }
-        if params.meta.client_capabilities().is_none() {
-            return Err(CallError::InvalidClientCapabilities);
-        }
-        if params.meta.contains_key("progressToken") {
-            return Err(CallError::ProgressNotSupported);
-        }
-
-        for (key, expected) in [
-            ("mcp-protocol-version", VERSION.as_str()),
-            ("mcp-method", CallToolRequestMethod::VALUE),
-        ] {
-            if single_header(headers, key)? != expected {
-                return Err(CallError::HeaderMismatch(key));
-            }
-        }
-        let name_header = single_header(headers, "mcp-name")?;
-        if !matches_name(name_header, &params.name) {
-            return Err(CallError::HeaderMismatch("mcp-name"));
+            return Err(CallError::InvalidParams(request.id));
         }
         Ok(Self {
             id: request.id,
+            name: params.name,
+            meta: params.meta,
+            params: raw.into(),
             body,
+        })
+    }
+
+    pub fn prepare(self, headers: &HeaderMap) -> Result<PreparedCall, CallError> {
+        let version_header = single_header(headers, "mcp-protocol-version")?;
+        let meta = self.meta.ok_or(CallError::MissingProtocolVersion)?;
+        let version = meta
+            .protocol_version()
+            .ok_or(CallError::MissingProtocolVersion)?;
+        if version_header != version.as_str() {
+            return Err(CallError::HeaderMismatch("mcp-protocol-version"));
+        }
+        if version != VERSION {
+            return Err(CallError::InvalidProtocolVersion);
+        }
+        if single_header(headers, "mcp-method")? != CallToolRequestMethod::VALUE {
+            return Err(CallError::HeaderMismatch("mcp-method"));
+        }
+        let name_header = single_header(headers, "mcp-name")?;
+        if !matches_name(name_header, &self.name) {
+            return Err(CallError::HeaderMismatch("mcp-name"));
+        }
+        if meta.client_capabilities().is_none() {
+            return Err(CallError::InvalidClientCapabilities);
+        }
+        if meta.contains_key("progressToken") {
+            return Err(CallError::ProgressNotSupported);
+        }
+
+        Ok(PreparedCall {
+            id: self.id,
+            body: self.body,
             name_header: name_header.clone(),
         })
     }
@@ -157,15 +230,23 @@ fn matches_name(header: &HeaderValue, expected: &str) -> bool {
 pub struct Reply {
     jsonrpc: JsonRpcVersion2_0,
     id: RequestId,
+    #[serde(skip)]
+    pub kind: ReplyKind,
     #[serde(flatten)]
     pub payload: Payload,
 }
 
-#[derive(Serialize)]
+pub enum ReplyKind {
+    Result,
+    ToolError,
+    RpcError(i32),
+}
+
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Payload {
-    Result(Box<RawValue>),
-    Error(Box<RawValue>),
+    Result(Arc<RawValue>),
+    Error(Arc<RawValue>),
 }
 
 #[derive(Deserialize)]
@@ -180,33 +261,50 @@ struct Response {
 
 #[derive(Deserialize)]
 struct RpcError {
-    #[serde(rename = "code")]
-    _code: i32,
+    code: i32,
     #[serde(rename = "message")]
     _message: String,
 }
 
+#[derive(Deserialize)]
+struct ResultFlags {
+    #[serde(default, rename = "isError")]
+    is_error: bool,
+}
+
 impl Reply {
     fn parse(body: &[u8], id: RequestId) -> Result<Self, ExchangeError> {
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(ExchangeError::InvalidResponse);
+        }
         let response: Response =
             serde_json::from_slice(body).map_err(|_| ExchangeError::InvalidResponse)?;
         if response.id.as_ref().is_some_and(|actual| actual != &id) {
             return Err(ExchangeError::UnexpectedId);
         }
-        let payload = match (response.result, response.error) {
+        let (payload, kind) = match (response.result, response.error) {
             (Some(result), None) if response.id.is_some() && result.get().starts_with('{') => {
-                Payload::Result(result)
+                // Classification is not a prerequisite for forwarding an opaque result.
+                let kind = if serde_json::from_str::<ResultFlags>(result.get())
+                    .is_ok_and(|flags| flags.is_error)
+                {
+                    ReplyKind::ToolError
+                } else {
+                    ReplyKind::Result
+                };
+                (Payload::Result(result.into()), kind)
             }
-            (None, Some(error)) => {
-                serde_json::from_str::<RpcError>(error.get())
+            (None, Some(error)) if error.get().starts_with('{') => {
+                let rpc = serde_json::from_str::<RpcError>(error.get())
                     .map_err(|_| ExchangeError::InvalidResponse)?;
-                Payload::Error(error)
+                (Payload::Error(error.into()), ReplyKind::RpcError(rpc.code))
             }
             _ => return Err(ExchangeError::InvalidResponse),
         };
         Ok(Self {
             jsonrpc: response.jsonrpc,
             id,
+            kind,
             payload,
         })
     }
@@ -229,7 +327,7 @@ impl HttpUpstream {
         Ok(Self { client, url })
     }
 
-    pub async fn send(&self, call: ToolCall) -> Result<Reply, ExchangeError> {
+    pub async fn send(&self, call: PreparedCall) -> Result<Reply, ExchangeError> {
         let response = self
             .client
             .post(self.url.clone())

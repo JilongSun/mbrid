@@ -838,10 +838,12 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "mbrid-bridge",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "url",
 ]
 
 [[package]]
