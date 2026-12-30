@@ -1,12 +1,11 @@
 use std::{collections::BTreeMap, pin::pin, time::Duration};
 
 use mbrid::{Failure, Outcome, UpstreamReply, Window};
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{Value, value::RawValue};
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 
-use super::fixture::{Host, body, bounded};
+use super::fixture::{Host, LOG, bounded};
 
-const LOG: &str = r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","logger":"fixture","data":"starting lookup"}}"#;
 const RESULT: &str = r#"{"resultType":"complete","content":[{"type":"text","text":"ok"}],"isError":false,"x-order":123456789012345678901}"#;
 const ERROR: &str =
     r#"{"code":-32602,"message":"invalid order","data":{"order":123456789012345678901}}"#;
@@ -16,20 +15,7 @@ fn event(data: &str) -> String {
 }
 
 async fn lookup(host: &mut Host) -> (mpsc::Sender<String>, JoinHandle<String>, Window) {
-    let mut rpc: Value = serde_json::from_str(&body("lookup", "{}")).unwrap();
-    rpc["id"] = json!(42);
-    rpc["params"]["_meta"]["io.modelcontextprotocol/logLevel"] = json!("info");
-    let request = host
-        .post("tools/call")
-        .header("mcp-name", "lookup")
-        .body(rpc.to_string());
-    let before = host.observations.mark();
-    let (pending, response) = host.begin_request(request).await;
-    assert_eq!(serde_json::from_str::<Value>(&pending.body).unwrap(), rpc);
-    let window = host
-        .observations
-        .between(before, host.observations.mark())
-        .unwrap();
+    let (pending, response, window) = host.lookup().await;
     (pending.open_sse(), response, window)
 }
 
@@ -65,6 +51,7 @@ async fn check_reply(field: &str, payload: &str) {
         bounded(window.wait_ready()).await.unwrap();
         let [row] = window.list().try_into().unwrap();
         let call = window.get(row.id).unwrap();
+        assert!(call.uncorrelated_error.is_none());
         let raw = match (field, call.reply.unwrap(), row.outcome.unwrap()) {
             ("result", UpstreamReply::Result(value), Outcome::Forwarded)
             | ("error", UpstreamReply::Error(value), Outcome::RpcError { code: -32602, .. }) => {
@@ -118,7 +105,9 @@ async fn assert_failed(response: JoinHandle<String>, window: Window, failure: Fa
     let [row] = window.list().try_into().unwrap();
     assert_eq!(row.outcome, Some(Outcome::Failed(failure)));
     assert!(row.replied_after.is_none());
-    assert!(window.get(row.id).unwrap().reply.is_none());
+    let detail = window.get(row.id).unwrap();
+    assert!(detail.reply.is_none());
+    assert!(detail.uncorrelated_error.is_none());
 }
 
 #[tokio::test]

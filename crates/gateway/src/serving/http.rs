@@ -161,6 +161,16 @@ async fn handle(
                 ExchangeError::Http(status) => Failure::UpstreamHttp(status.as_u16()),
                 ExchangeError::InvalidResponse => Failure::InvalidUpstreamResponse,
                 ExchangeError::UnexpectedId => Failure::UnexpectedResponseId,
+                ExchangeError::Uncorrelated(evidence) => {
+                    let status = evidence.http_status;
+                    if let Some(record) = &record {
+                        record.uncorrelated(evidence);
+                    }
+                    match status {
+                        200..=299 => Failure::UnexpectedResponseId,
+                        _ => Failure::UpstreamHttp(status),
+                    }
+                }
                 _ if error.is_timeout() => Failure::UpstreamTimeout,
                 _ => Failure::UpstreamTransport,
             };
