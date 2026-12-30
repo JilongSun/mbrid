@@ -16,6 +16,5 @@ about: Describe what you need and how to verify it.
 <!-- Give a small example or steps to check the outcome. Use synthetic data only.
 Do not include credentials, private URLs, or real exchange records. -->
 
-<!-- Maintainer: Before implementation, record the decision in a separate comment
-on this issue, then apply the design-accepted label. Note scope, trade-offs, and
-compatibility where relevant. A short decision is enough for a small change. -->
+<!-- Maintainer: Apply the design-accepted label once the scope and expected
+behavior are agreed. Note trade-offs and compatibility where relevant. -->

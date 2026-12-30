@@ -1,36 +1,144 @@
 name: SDK CI
+# Runs are indexed by head SHA. Record the other parent for same-revision edits.
+run-name: >-
+  ${{ github.event_name == 'pull_request' && format('PR #{0} on {1}', github.event.number, github.event.pull_request.base.sha) || github.event.head_commit.message }}
 
 on:
   pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
   push:
     branches: [main]
 
 permissions:
   contents: read
 
+concurrency:
+  group: sdk-ci-${{ github.event.number || github.run_id }}
+  # A description edit can reuse the in-progress build once it passes.
+  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
+
 jobs:
+  issue-link:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      actions: read
+    outputs:
+      sdk: ${{ steps.plan.outputs.sdk }}
+    steps:
+      - name: Check all linked issues and plan the SDK version
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          # No checkout in this job. Pin the reviewed planner just like an action.
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/.github/ci/pull_request.py?ref=$GITHUB_SHA" > plan.py
+          echo 'add8c0a06f3dd7dd5dae54c19c579aa0fec9b9c4e8b894897279ce254663f87f  plan.py' | sha256sum -c -
+          python3 -I plan.py plan
+
+      - name: Check version bot access
+        if: steps.plan.outputs.sdk == 'update'
+        env:
+          TRUSTED: >-
+            ${{ github.event.pull_request.head.repo.full_name == github.repository &&
+                github.event.pull_request.head.ref != 'main' &&
+                github.event.pull_request.user.id == github.event.repository.owner.id &&
+                github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+          CONFIGURED: ${{ vars.VERSION_APP_CLIENT_ID != '' && secrets.VERSION_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [[ "$TRUSTED" != true ]]; then
+            echo "::error::Version updates require an owner-controlled PR branch and run."
+            exit 1
+          fi
+          if [[ "$CONFIGURED" != true ]]; then
+            echo "::error::Configure VERSION_APP_CLIENT_ID and VERSION_APP_PRIVATE_KEY, then rerun this workflow."
+            exit 1
+          fi
+
+      - name: Get a short-lived installation token for this repository
+        if: steps.plan.outputs.sdk == 'update'
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.VERSION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.VERSION_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Recheck the live PR, main and version choice
+        if: steps.plan.outputs.sdk == 'update'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I "$RUNNER_TEMP/plan.py" recheck
+
+      - name: Commit version fields only if the branch still points to the reviewed head
+        if: steps.plan.outputs.sdk == 'update'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          oid=$(gh api graphql --input "$RUNNER_TEMP/version.json" |
+            jq -er '.data.createCommitOnBranch.commit.oid | select(type == "string" and length == 40)')
+          echo "Version committed at $oid. SDK checks will run on the new revision."
+
   sdk-ci:
+    needs: issue-link
+    if: "!cancelled()"
     runs-on: ubuntu-latest
     env:
       RUSTUP_TOOLCHAIN: stable
       RUSTDOCFLAGS: -D warnings
     steps:
+      # A skipped required job can count as success. Fail closed on an invalid
+      # decision, a failed write, or a revision superseded by the bot.
+      - name: Require a validated version on this revision
+        if: github.event_name == 'pull_request'
+        env:
+          CHECK: ${{ needs.issue-link.result }}
+          SDK: ${{ needs.issue-link.outputs.sdk }}
+        run: |
+          if [[ "$CHECK" != success ]]; then
+            echo "::error::Resolve the issue-link or version bot failure before running SDK checks."
+            exit 1
+          fi
+          case "$SDK" in
+            build) echo "Checking the current merge result." ;;
+            reuse) echo "SDK checks already passed on this head and base. Metadata was rechecked." ;;
+            update) echo "::error::Superseded by the version commit. Use checks on the new head."; exit 1 ;;
+            *) echo "::error::Missing SDK check decision."; exit 1 ;;
+          esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.issue-link.outputs.sdk != 'reuse'
         with:
           persist-credentials: false
+      - name: Test PR and version rules
+        if: needs.issue-link.outputs.sdk != 'reuse'
+        run: python3 -B -m unittest discover -s .github/ci
       - name: Set up stable Rust
+        if: needs.issue-link.outputs.sdk != 'reuse'
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
       - name: Check formatting
+        if: needs.issue-link.outputs.sdk != 'reuse'
         run: cargo fmt --all -- --check
       - name: Build and test the SDK independently
+        if: needs.issue-link.outputs.sdk != 'reuse'
         run: |
           cargo build --locked -p mbrid --lib
           cargo test --locked -p mbrid --lib --tests
       - name: Compile the README quick start and test SDK documentation
+        if: needs.issue-link.outputs.sdk != 'reuse'
         run: cargo test --locked -p mbrid --doc
       - name: Lint the workspace
+        if: needs.issue-link.outputs.sdk != 'reuse'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test the workspace
+        if: needs.issue-link.outputs.sdk != 'reuse'
         run: cargo test --locked --workspace
       - name: Build documentation
+        if: needs.issue-link.outputs.sdk != 'reuse'
         run: cargo doc --locked --workspace --no-deps
