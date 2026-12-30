@@ -8,7 +8,10 @@ use reqwest::{
     Client, StatusCode, Url,
     header::{self, HeaderMap},
 };
-use rmcp::model::{CallToolRequestMethod, ConstString, JsonRpcVersion2_0, RequestId};
+use rmcp::model::{
+    CallToolRequestMethod, ConstString, JsonRpcVersion2_0, LoggingMessageNotificationMethod,
+    ProgressNotificationMethod, ProgressNotificationParam, RequestId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sse_stream::SseStream;
@@ -97,6 +100,41 @@ struct RpcError {
 struct ResultFlags {
     #[serde(default, rename = "isError")]
     is_error: bool,
+}
+
+fn is_request_notification(data: &str) -> bool {
+    // In particular, id (even null), result and error must all be absent.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Notification<'a> {
+        #[serde(rename = "jsonrpc")]
+        _version: JsonRpcVersion2_0,
+        method: String,
+        #[serde(borrow)]
+        params: &'a RawValue,
+    }
+
+    let Ok(notification) = serde_json::from_str::<Notification>(data) else {
+        return false;
+    };
+    let params = notification.params.get();
+    // Serde also accepts positional arrays for structs; MCP requires objects.
+    if !data.trim_ascii_start().starts_with('{') || !params.starts_with('{') {
+        return false;
+    }
+    match notification.method.as_str() {
+        #[expect(
+            deprecated,
+            reason = "MCP 2026-07-28 still defines request-scoped logging"
+        )]
+        LoggingMessageNotificationMethod::VALUE => {
+            serde_json::from_str::<rmcp::model::LoggingMessageNotificationParam>(params).is_ok()
+        }
+        ProgressNotificationMethod::VALUE => {
+            serde_json::from_str::<ProgressNotificationParam>(params).is_ok()
+        }
+        _ => false,
+    }
 }
 
 impl Reply {
@@ -214,7 +252,10 @@ impl HttpUpstream {
             let mut events = SseStream::new(body.map_err(std::io::Error::other));
             while let Some(event) = events.next().await {
                 let event = event.map_err(|e| ExchangeError::Read(Box::new(e)))?;
-                if let Some(data) = event.data.filter(|data| !data.is_empty()) {
+                if let Some(data) = event.data
+                    && !data.is_empty()
+                    && !is_request_notification(&data)
+                {
                     return Reply::parse(data.as_bytes(), id, method);
                 }
             }
@@ -226,6 +267,63 @@ impl HttpUpstream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_request_notifications_can_precede_a_reply() {
+        use serde_json::json;
+
+        let log = json!({
+            "jsonrpc": "2.0", "method": "notifications/message",
+            "params": {"level": "info", "data": "ok"}
+        });
+        assert!(is_request_notification(&log.to_string()));
+        assert!(is_request_notification(
+            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"t","progress":1}}"#
+        ));
+        for (key, value) in [
+            ("id", json!(null)),
+            ("id", json!(42)),
+            ("result", json!({})),
+            ("error", json!(null)),
+        ] {
+            let mut invalid = log.clone();
+            invalid[key] = value;
+            assert!(!is_request_notification(&invalid.to_string()), "{invalid}");
+        }
+        for invalid in [
+            r#"{"jsonrpc":"1.0","method":"notifications/message","params":{"level":"info","data":"ok"}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info"}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/message","params":["info",null,"ok"]}"#,
+            r#"["2.0","notifications/message",{"level":"info","data":"ok"}]"#,
+        ] {
+            assert!(!is_request_notification(invalid), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn notifications_share_the_response_byte_limit() {
+        use sse_stream::{Sse, SseBody};
+
+        // Each event fits on its own. Together they exhaust the budget before the reply.
+        let log = format!(
+            r#"{{"jsonrpc":"2.0","method":"notifications/message","params":{{"level":"info","data":"{}"}}}}"#,
+            "x".repeat(MAX_RESPONSE_BYTES / 16)
+        );
+        let events = std::iter::repeat_n(Sse::default().data(log), 16)
+            .chain([Sse::default().data(r#"{"jsonrpc":"2.0","id":42,"result":{}}"#)])
+            .map(Ok::<_, std::convert::Infallible>);
+        let body = SseBody::new(futures_util::stream::iter(events));
+        let response = http::Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(reqwest::Body::wrap(body))
+            .unwrap();
+        assert!(matches!(
+            HttpUpstream::read_reply(response.into(), RequestId::Number(42), "tools/call").await,
+            Err(ExchangeError::Read(_))
+        ));
+    }
 
     #[test]
     fn rejects_mismatched_ids_and_ambiguous_replies() {

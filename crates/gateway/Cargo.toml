@@ -16,6 +16,7 @@ tokio = { version = "1", features = ["net", "sync"] }
 url = "2"
 
 [dev-dependencies]
+futures-util = "0.3"
 reqwest = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
