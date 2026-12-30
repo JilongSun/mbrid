@@ -1,7 +1,7 @@
 <h1 align="center">mbrid</h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.0-2563eb" alt="Version 0.2.0" />
+  <img src="https://img.shields.io/badge/version-0.2.1-2563eb" alt="Version 0.2.1" />
   <img src="https://img.shields.io/badge/MCP-2026--07--28-0f766e" alt="MCP 2026-07-28" />
   <img src="https://img.shields.io/badge/Rust-edition_2024-b45309?logo=rust&amp;logoColor=white" alt="Rust edition 2024" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-6554ac" alt="Apache License 2.0" />
