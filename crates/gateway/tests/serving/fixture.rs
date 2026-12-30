@@ -1,11 +1,13 @@
-use std::{future::ready, time::Duration};
+use std::{convert::Infallible, future::ready, time::Duration};
 
 use axum::{
     Router,
+    body::Body,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
 };
+use futures_util::{StreamExt, stream};
 use mbrid::{
     Active, Controller, GatewayDefinition, InstanceId, Mark, Observations, Serving, Upstream,
     Window,
@@ -42,6 +44,17 @@ pub struct Pending {
 }
 
 impl Pending {
+    /// Send chunks independently. Keeping the sender alive holds the stream open.
+    pub fn open_sse(self) -> mpsc::Sender<String> {
+        let (tx, mut rx) = mpsc::channel(1);
+        let chunks = stream::poll_fn(move |cx| rx.poll_recv(cx)).map(Ok::<_, Infallible>);
+        let body = Body::from_stream(chunks);
+        self.release
+            .send(([(header::CONTENT_TYPE, "text/event-stream")], body).into_response())
+            .unwrap();
+        tx
+    }
+
     pub fn respond(self, field: &str, value: &str, sse: bool) {
         // Only the correlation id comes from the request; never echo business values.
         #[derive(Deserialize)]

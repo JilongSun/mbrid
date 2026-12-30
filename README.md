@@ -18,13 +18,12 @@ No log parsing or live subscription is required.
 
 ## Quick start
 
-Both examples assume you have an MCP client and an upstream server that support
-stateless Streamable HTTP with MCP `2026-07-28`.
+You'll need an MCP client and an upstream server that support stateless
+Streamable HTTP with MCP `2026-07-28`. The SDK example below exposes a
+`library` endpoint and prints a summary of tool calls when you press Ctrl+C.
 
-### Embed the SDK and observe tool calls
-
-Add these dependencies to your application's `Cargo.toml`. The SDK is distributed
-through Git, not crates.io. This example pins a specific commit.
+Add these dependencies to your application's `Cargo.toml`. The SDK comes from
+Git, not crates.io.
 
 ```toml
 [dependencies]
@@ -32,51 +31,94 @@ mbrid = { git = "https://github.com/JilongSun/mbrid.git", rev = "784c82a4988ae27
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
 ```
 
-Save the following as `src/main.rs`. It creates a gateway instance in Rust
-without a configuration file, exposes one upstream as `library`, and keeps an
-observation handle so you can review the calls after the instance stops.
+Copy the Rust blocks below into `src/main.rs` in order. They form one program.
+
+### 1. Create and observe an SDK instance
+
+**Define the environment.** Map the client-facing endpoint `library` to the
+`books` upstream. Each call to `create()` starts a fresh observation history.
+Nothing is listening yet.
 
 ```rust no_run
-use std::{error::Error, time::Duration};
+use std::time::Duration;
 
-use mbrid::{GatewayDefinition, Serving, Upstream};
-use tokio::net::TcpListener;
+use mbrid::{DefinitionError, GatewayDefinition, GatewayInstance, Upstream};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let url = std::env::args().nth(1).ok_or("pass an upstream MCP URL")?;
+fn library(url: String) -> Result<GatewayInstance, DefinitionError> {
     let definition = GatewayDefinition::builder()
         .upstream("books", Upstream::new(url, Duration::from_secs(10)))
         .endpoint("library", "books")
         .build()?;
+    definition.create()
+}
+```
 
-    // Keep the observation handle before mounting transfers ownership.
-    let instance = definition.create()?;
-    let observations = instance.observations();
-    let begin = observations.mark();
+**Read the calls.** A mark records a position in one instance's history.
+Take a second mark to select the calls admitted since the first. Wait for
+their outcomes before printing the summary.
 
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let (serving, controller) = Serving::new(listener);
-    let task = tokio::spawn(serving.run());
-    let active = controller.mount("local", instance).await?;
-    println!("Connect your MCP client to http://{address}/mcp/local/library");
+```rust no_run
+use mbrid::{Mark, ObservationError, Observations};
 
-    let signal = tokio::signal::ctrl_c().await;
-    // Stop accepting calls before marking the end of the observation window.
-    active.request_stop();
+async fn report(
+    observations: &Observations,
+    begin: Mark,
+) -> Result<(), ObservationError> {
     let end = observations.mark();
-    active.wait_stopped().await;
-    controller.shutdown();
-    task.await??;
-    signal?;
-
-    // The window includes calls that were still in flight at the end mark.
     let calls = observations.between(begin, end)?;
     calls.wait_ready().await?;
     for call in calls.list() {
         println!("{}: {:?}", call.tool, call.outcome);
     }
+    Ok(())
+}
+```
+
+### 2. Mount the instance with Tokio
+
+**Serve the endpoint.** Bind a free loopback port and run the listener in a
+Tokio task. Mounting takes ownership of the instance. On Ctrl+C, stop accepting
+new requests and let in-flight requests finish before closing the listener.
+
+```rust no_run
+use std::error::Error;
+
+use mbrid::Serving;
+use tokio::net::TcpListener;
+
+async fn serve(
+    instance: mbrid::GatewayInstance,
+) -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (serving, controller) = Serving::new(listener);
+    let task = tokio::spawn(serving.run());
+    let active = controller.mount("local", instance).await?;
+    println!("MCP endpoint: http://{address}/mcp/local/library");
+
+    let signal = tokio::signal::ctrl_c().await;
+    active.request_stop();
+    active.wait_stopped().await;
+    controller.shutdown();
+    task.await??;
+    signal?;
+    Ok(())
+}
+```
+
+**Run and observe.** Keep the observation handle before handing the instance
+to `serve`. You can still read the same history after the listener shuts down.
+
+```rust ignore
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let url = std::env::args().nth(1).ok_or("pass an upstream MCP URL")?;
+    let instance = library(url)?;
+    let observations = instance.observations();
+    let begin = observations.mark();
+
+    serve(instance).await?;
+    report(&observations, begin).await?;
     Ok(())
 }
 ```

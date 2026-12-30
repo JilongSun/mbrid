@@ -1,6 +1,7 @@
 mod fidelity;
 mod fixture;
 mod protocol;
+mod sse;
 
 use std::{pin::pin, time::Duration};
 
