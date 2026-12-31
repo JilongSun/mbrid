@@ -14,7 +14,7 @@ use mbrid::{
 };
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
-use serde_json::value::RawValue;
+use serde_json::{Value, json, value::RawValue};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
@@ -22,6 +22,7 @@ use tokio::{
     time::timeout,
 };
 
+pub const LOG: &str = r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","logger":"fixture","data":"starting lookup"}}"#;
 pub const LIMIT: Duration = Duration::from_secs(5);
 
 pub async fn bounded<T>(future: impl Future<Output = T>) -> T {
@@ -165,6 +166,24 @@ impl Host {
         self.post("tools/call")
             .header("mcp-name", name)
             .body(body(name, args))
+    }
+
+    pub async fn lookup(&mut self) -> (Pending, JoinHandle<String>, Window) {
+        let mut rpc: Value = serde_json::from_str(&body("lookup", "{}")).unwrap();
+        rpc["id"] = json!(42);
+        rpc["params"]["_meta"]["io.modelcontextprotocol/logLevel"] = json!("info");
+        let request = self
+            .post("tools/call")
+            .header("mcp-name", "lookup")
+            .body(rpc.to_string());
+        let before = self.observations.mark();
+        let (pending, response) = self.begin_request(request).await;
+        assert_eq!(serde_json::from_str::<Value>(&pending.body).unwrap(), rpc);
+        let window = self
+            .observations
+            .between(before, self.observations.mark())
+            .unwrap();
+        (pending, response, window)
     }
 
     pub async fn begin_call(&mut self, name: &str, args: &str) -> (Pending, JoinHandle<String>) {

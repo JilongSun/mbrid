@@ -1,3 +1,4 @@
+mod correlation;
 mod fidelity;
 mod fixture;
 mod protocol;
@@ -129,7 +130,9 @@ async fn http_failure_is_ready_without_a_fabricated_rpc_reply() {
     );
     assert!(row.dispatched_after.is_some());
     assert!(row.replied_after.is_none());
-    assert!(window.get(row.id).unwrap().reply.is_none());
+    let detail = window.get(row.id).unwrap();
+    assert!(detail.reply.is_none());
+    assert!(detail.uncorrelated_error.is_none());
     host.shutdown().await;
 }
 

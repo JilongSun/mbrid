@@ -13,6 +13,8 @@ use serde_json::value::RawValue;
 use thiserror::Error;
 use tokio::sync::Notify;
 
+use crate::UncorrelatedError;
+
 /// The upstream payload, before any downstream response encoding.
 /// Leave a wildcard arm for future reply kinds.
 ///
@@ -98,18 +100,22 @@ pub struct ExchangeSummary {
     pub upstream: Arc<str>,
     pub accepted_at: SystemTime,
     pub dispatched_after: Option<Duration>,
+    /// Only a response with a matching RPC ID counts as a reply.
     pub replied_after: Option<Duration>,
     pub duration: Option<Duration>,
     pub outcome: Option<Outcome>,
 }
 
-/// A point-in-time view. Complete MCP parameters and replies can contain sensitive data.
+/// A point-in-time view. Parameters, replies and error evidence can contain sensitive data.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Exchange {
     pub summary: ExchangeSummary,
     pub params: Arc<RawValue>,
     pub reply: Option<UpstreamReply>,
+    /// An upstream error seen on this exchange, not a reply to this call.
+    /// When present, both `reply` and [`ExchangeSummary::replied_after`] are absent.
+    pub uncorrelated_error: Option<UncorrelatedError>,
 }
 
 /// Invalid window boundaries or a gap in the recorded evidence.
@@ -207,6 +213,7 @@ impl Observations {
             },
             params,
             reply: None,
+            uncorrelated_error: None,
         });
         Recording {
             observations: self.clone(),
@@ -281,6 +288,10 @@ impl Recording {
         let row = &mut self.observations.rows()[self.index];
         row.summary.replied_after = Some(self.start.elapsed());
         row.reply = Some(reply.clone());
+    }
+
+    pub fn uncorrelated(&self, error: UncorrelatedError) {
+        self.observations.rows()[self.index].uncorrelated_error = Some(error);
     }
 
     pub fn finish(mut self, outcome: Outcome) {

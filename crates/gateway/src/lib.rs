@@ -8,6 +8,7 @@ mod serving;
 pub use definition::{
     DefinitionBuilder, DefinitionError, GatewayDefinition, GatewayInstance, Upstream,
 };
+pub use mbrid_bridge::exchange::{ResponseId, RpcId, UncorrelatedError};
 pub use records::{
     Exchange, ExchangeId, ExchangeSummary, Failure, InstanceId, Mark, ObservationError,
     Observations, Outcome, UpstreamReply, Window,

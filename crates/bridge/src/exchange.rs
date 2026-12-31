@@ -35,6 +35,8 @@ pub enum ExchangeError {
     InvalidResponse,
     #[error("upstream response id does not match the request")]
     UnexpectedId,
+    #[error("upstream RPC error cannot be attributed to the request")]
+    Uncorrelated(UncorrelatedError),
 }
 
 impl ExchangeError {
@@ -79,10 +81,57 @@ pub enum Payload {
     Error(Arc<RawValue>),
 }
 
+/// An MCP identifier. A number and its string representation are different IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RpcId {
+    Number(i64),
+    String(Arc<str>),
+}
+
+impl RpcId {
+    fn from_request_id(id: RequestId) -> Self {
+        match id {
+            RequestId::Number(n) => Self::Number(n),
+            RequestId::String(s) => Self::String(s),
+        }
+    }
+}
+
+/// How the upstream error identified its request, without filling in an absent ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResponseId {
+    Missing,
+    Null,
+    Value(RpcId),
+}
+
+/// An RPC error received on the HTTP exchange but not attributable to the call.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct UncorrelatedError {
+    pub expected_id: RpcId,
+    pub actual_id: ResponseId,
+    pub http_status: u16,
+    /// The original JSON error object, including any data and extension fields.
+    pub error: Arc<RawValue>,
+}
+
+impl std::fmt::Debug for UncorrelatedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Do not expose business data through transport error diagnostics.
+        f.debug_struct("UncorrelatedError")
+            .field("http_status", &self.http_status)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Deserialize)]
 struct Response {
     jsonrpc: JsonRpcVersion2_0,
-    id: Option<RequestId>,
+    #[serde(default, deserialize_with = "present")]
+    id: Option<Option<RequestId>>,
     #[serde(default, deserialize_with = "present")]
     result: Option<Box<RawValue>>,
     #[serde(default, deserialize_with = "present")]
@@ -138,17 +187,23 @@ fn is_request_notification(data: &str) -> bool {
 }
 
 impl Reply {
-    fn parse(body: &[u8], id: RequestId, method: &str) -> Result<Self, ExchangeError> {
+    fn parse(
+        body: &[u8],
+        id: RequestId,
+        method: &str,
+        status: StatusCode,
+    ) -> Result<Self, ExchangeError> {
         if !body.trim_ascii_start().starts_with(b"{") {
             return Err(ExchangeError::InvalidResponse);
         }
         let response: Response =
             serde_json::from_slice(body).map_err(|_| ExchangeError::InvalidResponse)?;
-        if response.id.as_ref().is_some_and(|actual| actual != &id) {
-            return Err(ExchangeError::UnexpectedId);
-        }
+        let actual = response.id.as_ref().and_then(Option::as_ref);
         let (payload, kind) = match (response.result, response.error) {
-            (Some(result), None) if response.id.is_some() && result.get().starts_with('{') => {
+            (Some(result), None) if actual.is_some() && result.get().starts_with('{') => {
+                if actual != Some(&id) {
+                    return Err(ExchangeError::UnexpectedId);
+                }
                 // Classification is not a prerequisite for forwarding an opaque result.
                 let kind = if method == CallToolRequestMethod::VALUE
                     && serde_json::from_str::<ResultFlags>(result.get())
@@ -163,6 +218,19 @@ impl Reply {
             (None, Some(error)) if error.get().starts_with('{') => {
                 let rpc = serde_json::from_str::<RpcError>(error.get())
                     .map_err(|_| ExchangeError::InvalidResponse)?;
+                if actual != Some(&id) {
+                    let actual_id = match response.id {
+                        None => ResponseId::Missing,
+                        Some(None) => ResponseId::Null,
+                        Some(Some(value)) => ResponseId::Value(RpcId::from_request_id(value)),
+                    };
+                    return Err(ExchangeError::Uncorrelated(UncorrelatedError {
+                        expected_id: RpcId::from_request_id(id),
+                        actual_id,
+                        http_status: status.as_u16(),
+                        error: error.into(),
+                    }));
+                }
                 (Payload::Error(error.into()), ReplyKind::RpcError(rpc.code))
             }
             _ => return Err(ExchangeError::InvalidResponse),
@@ -234,16 +302,17 @@ impl HttpUpstream {
                 .await
                 .map_err(ExchangeError::Read)?
                 .to_bytes();
-            let reply = Reply::parse(&bytes, id, method);
-            // Error statuses may carry an actual RPC error, but not a successful result.
-            if !status.is_success()
-                && !reply
-                    .as_ref()
-                    .is_ok_and(|reply| matches!(reply.payload, Payload::Error(_)))
-            {
-                return Err(ExchangeError::Http(status));
-            }
-            return reply;
+            let reply = Reply::parse(&bytes, id, method, status);
+            // Even an HTTP failure can carry an RPC error, correlated or not.
+            return match &reply {
+                Ok(Reply {
+                    payload: Payload::Error(_),
+                    ..
+                })
+                | Err(ExchangeError::Uncorrelated(_)) => reply,
+                _ if !status.is_success() => Err(ExchangeError::Http(status)),
+                _ => reply,
+            };
         }
         if !status.is_success() {
             return Err(ExchangeError::Http(status));
@@ -256,7 +325,7 @@ impl HttpUpstream {
                     && !data.is_empty()
                     && !is_request_notification(&data)
                 {
-                    return Reply::parse(data.as_bytes(), id, method);
+                    return Reply::parse(data.as_bytes(), id, method, status);
                 }
             }
         }
@@ -328,25 +397,22 @@ mod tests {
     #[test]
     fn rejects_mismatched_ids_and_ambiguous_replies() {
         let id = RequestId::Number(42);
-        for body in [
-            r#"{"jsonrpc":"2.0","id":"42","result":{}}"#,
-            r#"{"jsonrpc":"2.0","id":43,"error":{"code":-32602,"message":"oops"}}"#,
-        ] {
-            assert!(matches!(
-                Reply::parse(body.as_bytes(), id.clone(), "tools/call"),
-                Err(ExchangeError::UnexpectedId)
-            ));
-        }
+        let parse =
+            |body: &str| Reply::parse(body.as_bytes(), id.clone(), "tools/call", StatusCode::OK);
+        assert!(matches!(
+            parse(r#"{"jsonrpc":"2.0","id":"42","result":{}}"#),
+            Err(ExchangeError::UnexpectedId)
+        ));
         for body in [
             r#"{"jsonrpc":"2.0","result":{}}"#,
             r#"{"jsonrpc":"2.0","id":42,"result":{},"error":null}"#,
             r#"{"jsonrpc":"2.0","id":42,"result":{},"error":{"code":-32602,"message":"oops"}}"#,
             r#"{"jsonrpc":"2.0","id":42,"error":{"data":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32602}}"#,
+            r#"{"jsonrpc":"2.0","id":false,"error":{"code":1,"message":"bad"}}"#,
+            r#"{"jsonrpc":"2.0","error":[1,"bad"]}"#,
         ] {
-            assert!(matches!(
-                Reply::parse(body.as_bytes(), id.clone(), "tools/call"),
-                Err(ExchangeError::InvalidResponse)
-            ));
+            assert!(matches!(parse(body), Err(ExchangeError::InvalidResponse)));
         }
     }
 
